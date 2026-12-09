@@ -1,0 +1,103 @@
+import { createServer } from 'node:http';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createApp } from './app.js';
+import { loadEnv } from './config/env.js';
+import { migratePool } from './db/migrate.js';
+import { createPool } from './db/pool.js';
+import { canPrettyPrint, createLogger } from './lib/logger.js';
+import { createOriginPolicy } from './lib/origins.js';
+import { PgTranscriptionRepository } from './repositories/transcription.repository.js';
+import { GeminiLiveProvider } from './services/stt/gemini.provider.js';
+import { ProviderRegistry } from './services/stt/registry.js';
+import { WhisperHttpProvider } from './services/stt/whisper.provider.js';
+import { TranscriptionService } from './services/transcription.service.js';
+import { TtsService } from './services/tts/tts.service.js';
+import { attachTranscribeWs } from './ws/transcribe.handler.js';
+
+const env = loadEnv();
+const isProd = env.NODE_ENV === 'production';
+const logger = createLogger(env.LOG_LEVEL, !isProd && (await canPrettyPrint()));
+
+const pool = createPool(env);
+pool.on('error', (err) => logger.error({ err }, 'idle postgres client error'));
+
+if (env.RUN_MIGRATIONS_ON_START) {
+  try {
+    const ran = await migratePool(pool);
+    logger.info({ ran }, ran.length ? 'applied database migrations' : 'database schema up to date');
+  } catch (err) {
+    logger.fatal({ err }, 'database migration failed – is PostgreSQL running and DATABASE_URL correct?');
+    process.exit(1);
+  }
+}
+
+const registry = new ProviderRegistry(
+  [
+    new GeminiLiveProvider(
+      {
+        apiKey: env.GEMINI_API_KEY,
+        model: env.GEMINI_MODEL,
+        apiVersion: env.GEMINI_API_VERSION,
+        responseModality: env.GEMINI_RESPONSE_MODALITY,
+      },
+      logger.child({ provider: 'gemini' }),
+    ),
+    new WhisperHttpProvider({ url: env.WHISPER_URL, model: env.WHISPER_MODEL }, logger.child({ provider: 'whisper' })),
+  ],
+  env.STT_DEFAULT_PROVIDER,
+);
+for (const p of registry.list()) {
+  if (!p.available) logger.warn({ provider: p.id }, `provider unavailable: ${p.reason}`);
+}
+
+// Default to the monorepo's client build so `npm run build && npm start` serves the full stack.
+const here = dirname(fileURLToPath(import.meta.url));
+const defaultDist = join(here, '..', '..', 'client', 'dist');
+const clientDistDir = env.CLIENT_DIST_DIR ?? (existsSync(defaultDist) ? defaultDist : undefined);
+
+const origins = createOriginPolicy(env.CORS_ORIGINS, isProd);
+const app = createApp({
+  db: pool,
+  transcriptions: new TranscriptionService(new PgTranscriptionRepository(pool)),
+  registry,
+  tts: new TtsService({ url: env.TTS_HTTP_URL, model: env.TTS_MODEL, voice: env.TTS_VOICE }),
+  logger,
+  isOriginAllowed: (o) => origins.isAllowed(o),
+  clientDistDir,
+  trustProxy: isProd,
+});
+
+const server = createServer(app);
+const closeWs = attachTranscribeWs(server, {
+  registry,
+  logger: logger.child({ component: 'ws' }),
+  // Browsers always send Origin on WS upgrades: allow same-host pages plus configured origins.
+  isOriginAllowed: (origin, host) => origins.isAllowed(origin, host),
+  maxSessionSeconds: env.MAX_SESSION_SECONDS,
+});
+
+server.listen(env.PORT, env.HOST, () => {
+  logger.info(
+    { port: env.PORT, defaultProvider: registry.defaultProvider(), servingClient: !!clientDistDir },
+    `server listening on http://localhost:${env.PORT}`,
+  );
+});
+
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info({ signal }, 'shutting down');
+  const force = setTimeout(() => process.exit(1), 10_000).unref();
+  await closeWs();
+  server.close();
+  server.closeAllConnections();
+  await pool.end();
+  clearTimeout(force);
+  process.exit(0);
+}
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('unhandledRejection', (err) => logger.error({ err }, 'unhandled promise rejection'));

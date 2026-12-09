@@ -1,0 +1,25 @@
+{
+  "name": "vaani-stt",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real-time multilingual (English / Hindi / Hinglish) speech-to-text with PostgreSQL-backed history",
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,client -c blue,magenta \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w server && npm run build -w client",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w client",
+    "test": "npm run test -w server",
+    "start": "npm run start -w server",
+    "migrate": "npm run migrate -w server",
+    "db:up": "docker compose up -d db"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

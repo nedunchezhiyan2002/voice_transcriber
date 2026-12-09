@@ -1,0 +1,61 @@
+# Local development & self-hosting.
+#   docker compose up -d db            -> PostgreSQL only (run the app with `npm run dev`)
+#   docker compose up --build          -> PostgreSQL + full-stack app on http://localhost:8080
+#   docker compose --profile whisper up -> also start a self-hosted faster-whisper server
+#   docker compose --profile tts up     -> also start a self-hosted Kokoro TTS server
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vaani
+      POSTGRES_PASSWORD: vaani
+      POSTGRES_DB: vaani
+    ports:
+      - '5432:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U vaani -d vaani']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+      DATABASE_URL: postgres://vaani:vaani@db:5432/vaani
+      # Uncomment when running the optional profiles below:
+      # WHISPER_URL: http://whisper:8000
+      # TTS_HTTP_URL: http://tts:8880
+    ports:
+      - '8080:8080'
+
+  whisper:
+    profiles: ['whisper']
+    image: fedirz/faster-whisper-server:latest-cpu
+    environment:
+      WHISPER__MODEL: Systran/faster-whisper-small
+    ports:
+      - '8000:8000'
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+
+  tts:
+    profiles: ['tts']
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    ports:
+      - '8880:8880'
+
+volumes:
+  pgdata:
+  hf-cache:
