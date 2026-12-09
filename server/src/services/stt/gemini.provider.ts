@@ -42,9 +42,18 @@ const SYSTEM_INSTRUCTION = [
 
 /** Silence (no new transcription) after which an in-progress utterance is finalized. */
 const UTTERANCE_IDLE_MS = 1800;
-/** How long `finish()` waits for trailing transcription after the audio stream ends. */
-const FLUSH_IDLE_MS = 1200;
-const FLUSH_MAX_MS = 5000;
+/**
+ * Silence appended when the user stops or pauses. Gemini only emits input transcription once
+ * its own VAD closes the utterance; without trailing silence, words spoken right before
+ * Stop were sometimes never transcribed (measured with gemini-3.8-live).
+ */
+const TAIL_SILENCE_MS = 1000;
+/** After Stop: once trailing transcription has arrived, wait this long for further fragments. */
+const FLUSH_SETTLE_MS = 800;
+/** After Stop: if nothing arrives at all, give up after this much inactivity. */
+const FLUSH_IDLE_MS = 2500;
+/** Hard cap; must stay below the client's 8 s stop timeout. */
+const FLUSH_MAX_MS = 6500;
 const MAX_RECONNECTS = 3;
 /** Audio buffered while (re)connecting: 10 s of 16 kHz 16-bit mono. */
 const MAX_PENDING_BYTES = 16000 * 2 * 10;
@@ -93,6 +102,10 @@ class GeminiLiveSession implements STTSession {
   private language?: DetectedLanguage;
   private idleTimer?: NodeJS.Timeout;
   private lastActivity = Date.now();
+  /** Set when finish() starts flushing; used to detect the trailing transcript. */
+  private flushStarted = 0;
+  private transcriptAfterFlush = false;
+  private turnEndedAfterFlush = false;
   private readonly mimeType: string;
 
   constructor(
@@ -233,8 +246,15 @@ class GeminiLiveSession implements STTSession {
       if (input.finished) this.finalizeUtterance();
       else if (input.text) this.emitPartial();
     }
+    if (this.flushStarted && input?.text) this.transcriptAfterFlush = true;
     // The model's turn ending means the user's utterance was closed by server-side VAD.
-    if (content.turnComplete || content.generationComplete) this.finalizeUtterance();
+    if (content.turnComplete || content.generationComplete) {
+      if (this.flushStarted) {
+        this.turnEndedAfterFlush = true;
+        this.lastActivity = Date.now();
+      }
+      this.finalizeUtterance();
+    }
   }
 
   private currentText(): string {
@@ -290,25 +310,39 @@ class GeminiLiveSession implements STTSession {
     }
   }
 
+  /** Closes the current utterance: trailing silence lets Gemini's VAD end it, then end the stream. */
+  private endOfSpeech() {
+    if (!this.ready || !this.live) return;
+    // Anything still buffered from a reconnect goes first.
+    this.flushPending();
+    const chunkBytes = (this.options.sampleRate * 2) / 10; // 100 ms
+    const chunks = Math.ceil(TAIL_SILENCE_MS / 100);
+    for (let i = 0; i < chunks; i++) this.sendNow(Buffer.alloc(chunkBytes));
+    this.live.sendRealtimeInput({ audioStreamEnd: true });
+  }
+
   pause() {
-    if (this.ready) this.live?.sendRealtimeInput({ audioStreamEnd: true });
+    this.endOfSpeech();
   }
 
   async finish() {
     if (this.closed) return;
     this.closing = true;
-    if (this.ready) this.live?.sendRealtimeInput({ audioStreamEnd: true });
+    this.flushStarted = Date.now();
+    this.endOfSpeech();
     const started = Date.now();
     this.lastActivity = Date.now();
-    // Wait until transcription stops arriving (or the hard cap) so trailing words are not lost.
+    // Wait for the trailing transcription (or end of turn) to arrive so the last words are not lost.
     await new Promise<void>((resolve) => {
       const tick = setInterval(() => {
         const now = Date.now();
-        if (now - this.lastActivity >= FLUSH_IDLE_MS || now - started >= FLUSH_MAX_MS) {
+        const idle = now - this.lastActivity;
+        const gotTail = this.transcriptAfterFlush || this.turnEndedAfterFlush;
+        if ((gotTail && idle >= FLUSH_SETTLE_MS) || idle >= FLUSH_IDLE_MS || now - started >= FLUSH_MAX_MS) {
           clearInterval(tick);
           resolve();
         }
-      }, 100);
+      }, 50);
     });
     this.finalizeUtterance();
     this.close();

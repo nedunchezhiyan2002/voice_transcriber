@@ -115,6 +115,47 @@ describe('GeminiLiveProvider', () => {
     expect(fake.sent).toContainEqual({ audioStreamEnd: true });
   });
 
+  it('on stop, sends trailing silence then waits for the late transcription of the last phrase', async () => {
+    const fake = fakeGemini();
+    const { events, log } = recorder();
+    const p = new GeminiLiveProvider(
+      { apiKey: 'k', model: 'm', apiVersion: 'v1alpha', responseModality: 'AUDIO', createClient: () => fake.client },
+      logger,
+    );
+    const session = await p.startSession({ language: 'auto', sampleRate: 16000 }, events);
+    session.sendAudio(Buffer.alloc(3200, 1));
+    fake.sent.length = 0;
+
+    const started = Date.now();
+    const finishing = session.finish();
+    // 1 s of zeroed 16 kHz PCM (10 × 100 ms) precedes the end-of-stream signal.
+    const silence = fake.sent.slice(0, -1) as Array<{ audio: { data: string } }>;
+    expect(silence).toHaveLength(10);
+    expect(silence.every((m) => Buffer.from(m.audio.data, 'base64').equals(Buffer.alloc(3200)))).toBe(true);
+    expect(fake.sent.at(-1)).toEqual({ audioStreamEnd: true });
+
+    // Gemini delivers the last phrase ~1.5 s after the stream ended (longer than the old 1.2 s window).
+    setTimeout(() => fake.emit({ serverContent: { inputTranscription: { text: 'are you okay' } } }), 1500);
+    await finishing;
+    expect(log.filter((e) => e[0] === 'final')).toEqual([['final', 'are you okay', undefined]]);
+    expect(Date.now() - started).toBeLessThan(6500);
+  });
+
+  it('finishes promptly once the turn completes after stop', async () => {
+    const fake = fakeGemini();
+    const p = new GeminiLiveProvider(
+      { apiKey: 'k', model: 'm', apiVersion: 'v1alpha', responseModality: 'AUDIO', createClient: () => fake.client },
+      logger,
+    );
+    const session = await p.startSession({ language: 'auto', sampleRate: 16000 }, recorder().events);
+    const started = Date.now();
+    const finishing = session.finish();
+    setTimeout(() => fake.emit({ serverContent: { turnComplete: true } }), 200);
+    await finishing;
+    // 200 ms + 800 ms settle, well below the 2.5 s no-activity fallback.
+    expect(Date.now() - started).toBeLessThan(1800);
+  });
+
   it('rejects when the server closes before setup completes', async () => {
     const client = {
       live: {
