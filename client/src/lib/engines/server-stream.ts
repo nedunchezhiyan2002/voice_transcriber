@@ -1,6 +1,6 @@
 import { wsUrl } from '../api';
 import type { DetectedLanguage, LanguageHint } from '../types';
-import type { EngineEvents, TranscriptionEngine } from './types';
+import type { EngineEvents, SessionStats, TranscriptionEngine } from './types';
 
 type ServerMessage =
   | { type: 'ready'; sessionId: string; provider: string }
@@ -8,7 +8,7 @@ type ServerMessage =
   | { type: 'partial'; segmentId: number; text: string }
   | { type: 'final'; segmentId: number; text: string; language: DetectedLanguage }
   | { type: 'error'; code: string; message: string; fatal: boolean }
-  | { type: 'stopped'; durationSeconds: number; language: DetectedLanguage }
+  | { type: 'stopped'; durationSeconds: number; language: DetectedLanguage; stats?: SessionStats }
   | { type: 'pong'; t: number };
 
 const MAX_RECONNECTS = 5;
@@ -32,6 +32,7 @@ export class ServerStreamEngine implements TranscriptionEngine {
   private bufferBytes = 0;
   private partial = '';
   private languages: DetectedLanguage[] = [];
+  private stats?: SessionStats;
   private stopResolver?: () => void;
   private pingTimer?: number;
 
@@ -101,6 +102,7 @@ export class ServerStreamEngine implements TranscriptionEngine {
             }
             break;
           case 'stopped':
+            this.stats = msg.stats;
             this.stopResolver?.();
             break;
         }
@@ -212,7 +214,7 @@ export class ServerStreamEngine implements TranscriptionEngine {
       this.partial = '';
     }
     this.dispose();
-    return { language: summarize(this.languages) };
+    return { language: summarize(this.languages), stats: this.stats };
   }
 
   dispose() {

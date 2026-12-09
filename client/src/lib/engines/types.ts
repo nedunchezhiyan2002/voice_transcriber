@@ -1,5 +1,14 @@
 import type { DetectedLanguage, LanguageHint } from '../types';
 
+/** Server-side diagnostics for a finished recording. Levels are RMS, 0..1. */
+export interface SessionStats {
+  audioSeconds: number;
+  peakLevel: number;
+  avgLevel: number;
+  partials: number;
+  segments: number;
+}
+
 export type EngineStatus = 'connecting' | 'listening' | 'paused' | 'reconnecting';
 
 export interface EngineEvents {
@@ -20,7 +29,7 @@ export interface TranscriptionEngine {
   pause(): void;
   resume(): void;
   /** Flush and finish. Resolves with the language summary reported by the engine, if any. */
-  stop(): Promise<{ language?: DetectedLanguage }>;
+  stop(): Promise<{ language?: DetectedLanguage; stats?: SessionStats }>;
   /** Abort without waiting. */
   dispose(): void;
 }

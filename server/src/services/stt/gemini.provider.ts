@@ -104,6 +104,8 @@ class GeminiLiveSession implements STTSession {
   private lastActivity = Date.now();
   /** Set when finish() starts flushing; used to detect the trailing transcript. */
   private flushStarted = 0;
+  /** What Gemini sent during the session, logged on close for troubleshooting. */
+  private readonly stats = { messages: 0, inputTranscriptions: 0, interimTranscriptions: 0, modelTurnChunks: 0, turnCompletes: 0 };
   private transcriptAfterFlush = false;
   private turnEndedAfterFlush = false;
   private readonly mimeType: string;
@@ -212,6 +214,14 @@ class GeminiLiveSession implements STTSession {
   }
 
   private handleMessage(msg: LiveServerMessage) {
+    this.stats.messages++;
+    if (msg.serverContent?.inputTranscription?.text) this.stats.inputTranscriptions++;
+    if (msg.serverContent?.interimInputTranscription?.text) this.stats.interimTranscriptions++;
+    if (msg.serverContent?.modelTurn) this.stats.modelTurnChunks++;
+    if (msg.serverContent?.turnComplete) this.stats.turnCompletes++;
+    if (msg.serverContent?.inputTranscription?.text) {
+      this.logger.debug({ text: msg.serverContent.inputTranscription.text }, 'gemini input transcription');
+    }
     if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate.newHandle) {
       this.resumeHandle = msg.sessionResumptionUpdate.newHandle;
     }
@@ -353,6 +363,7 @@ class GeminiLiveSession implements STTSession {
     this.closed = true;
     this.closing = true;
     clearTimeout(this.idleTimer);
+    this.logger.info({ model: this.config.model, language: this.options.language, ...this.stats }, 'gemini live session summary');
     this.pending = [];
     try {
       this.live?.close();

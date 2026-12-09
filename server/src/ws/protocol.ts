@@ -27,5 +27,11 @@ export type ServerMessage =
   | { type: 'partial'; segmentId: number; text: string }
   | { type: 'final'; segmentId: number; text: string; language: string }
   | { type: 'error'; code: string; message: string; fatal: boolean }
-  | { type: 'stopped'; durationSeconds: number; language: string }
+  | {
+      type: 'stopped';
+      durationSeconds: number;
+      language: string;
+      /** Diagnostics about the audio received and what the provider returned. */
+      stats?: { audioSeconds: number; peakLevel: number; avgLevel: number; partials: number; segments: number };
+    }
   | { type: 'pong'; t: number };

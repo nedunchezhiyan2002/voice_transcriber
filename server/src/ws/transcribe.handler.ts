@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import type { Logger } from '../lib/logger.js';
 import { detectLanguage, mergeLanguages, type DetectedLanguage } from '../lib/text.js';
+import { pcm16Rms } from '../lib/wav.js';
 import type { ProviderRegistry } from '../services/stt/registry.js';
 import { STTError, type STTSession } from '../services/stt/types.js';
 import { ClientMessageSchema, type ClientMessage, type ServerMessage } from './protocol.js';
@@ -75,6 +76,18 @@ function handleConnection(ws: WebSocket, opts: TranscribeWsOptions) {
   let audioBytes = 0;
   let segmentId = 0;
   const languages: DetectedLanguage[] = [];
+  // Diagnostics: microphone level of the audio actually received (RMS per frame, 0..1).
+  let peakLevel = 0;
+  let levelSum = 0;
+  let frames = 0;
+  let partials = 0;
+  const diagnostics = () => ({
+    audioSeconds: durationSeconds(),
+    peakLevel: Math.round(peakLevel * 1000) / 1000,
+    avgLevel: frames ? Math.round((levelSum / frames) * 1000) / 1000 : 0,
+    partials,
+    segments: segmentId,
+  });
 
   const send = (msg: ServerMessage) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
@@ -86,14 +99,16 @@ function handleConnection(ws: WebSocket, opts: TranscribeWsOptions) {
     if (state === 'stopping' || state === 'closed') return;
     const current = session;
     state = 'stopping';
-    log.info({ reason, durationSeconds: durationSeconds(), segments: segmentId }, 'stopping transcription session');
+    log.info({ reason, ...diagnostics() }, 'stopping transcription session');
     try {
       await current?.finish();
     } catch (err) {
       log.warn({ err }, 'error while finishing stt session');
     }
     session = undefined;
-    send({ type: 'stopped', durationSeconds: durationSeconds(), language: mergeLanguages(languages) });
+    const stats = diagnostics();
+    log.info(stats, 'transcription session finished');
+    send({ type: 'stopped', durationSeconds: durationSeconds(), language: mergeLanguages(languages), stats });
     state = 'closed';
     if (ws.readyState === ws.OPEN) ws.close(1000, 'stopped');
   };
@@ -120,8 +135,12 @@ function handleConnection(ws: WebSocket, opts: TranscribeWsOptions) {
       const s = await provider.startSession(
         { language: msg.language, sampleRate },
         {
-          onPartial: (text) => send({ type: 'partial', segmentId, text }),
+          onPartial: (text) => {
+            partials++;
+            send({ type: 'partial', segmentId, text });
+          },
           onFinal: (text, providerLang) => {
+            log.debug({ segmentId, text }, 'final transcript');
             const detected = detectLanguage(text);
             const language = detected !== 'unknown' ? detected : (providerLang ?? 'unknown');
             languages.push(language);
@@ -159,6 +178,10 @@ function handleConnection(ws: WebSocket, opts: TranscribeWsOptions) {
       const buf = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
       if (buf.length % 2 !== 0) return; // not 16-bit PCM
       audioBytes += buf.length;
+      const level = pcm16Rms(buf);
+      peakLevel = Math.max(peakLevel, level);
+      levelSum += level;
+      frames++;
       session.sendAudio(buf);
       if (durationSeconds() >= opts.maxSessionSeconds) {
         sendError('session_limit', `Maximum session length of ${opts.maxSessionSeconds}s reached`, false);

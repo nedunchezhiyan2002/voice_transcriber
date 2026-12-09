@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MicRecorder } from '../audio/mic-recorder';
 import { ServerStreamEngine } from '../lib/engines/server-stream';
-import type { EngineStatus, TranscriptionEngine } from '../lib/engines/types';
+import type { EngineStatus, SessionStats, TranscriptionEngine } from '../lib/engines/types';
 import { WebSpeechEngine } from '../lib/engines/web-speech';
 import type { DetectedLanguage, LanguageHint, ProviderId, Segment } from '../lib/types';
 
@@ -123,8 +123,9 @@ export function useTranscriber() {
       timerStop();
       micRef.current?.pause();
       let language: DetectedLanguage | undefined;
+      let stats: SessionStats | undefined;
       try {
-        ({ language } = afterError ? { language: undefined } : await engine.stop());
+        ({ language, stats } = afterError ? { language: undefined, stats: undefined } : await engine.stop());
       } catch {
         /* engine already gone */
       }
@@ -140,7 +141,7 @@ export function useTranscriber() {
         setPhase('review');
       } else {
         setPhase('idle');
-        if (!afterError) setWarning('No speech was recognised.');
+        if (!afterError) setWarning(explainNoSpeech(stats));
       }
     },
     [teardown],
@@ -196,4 +197,17 @@ export function useTranscriber() {
     dismissWarning: () => setWarning(null),
     dismissError: () => setError(null),
   };
+}
+
+/** Turns server diagnostics into an actionable message when nothing was transcribed. */
+export function explainNoSpeech(stats?: SessionStats): string {
+  if (!stats) return 'No speech was recognised.';
+  const level = `peak mic level ${(stats.peakLevel * 100).toFixed(1)}%`;
+  if (stats.audioSeconds < 0.5) {
+    return 'No speech was recognised: no audio reached the server. Check that the microphone is allowed for this site.';
+  }
+  if (stats.peakLevel < 0.01) {
+    return `No speech was recognised: the microphone is silent (${stats.audioSeconds.toFixed(1)}s received, ${level}). Check the selected input device and that it isn't muted.`;
+  }
+  return `No speech was recognised: ${stats.audioSeconds.toFixed(1)}s of audio reached the server (${level}) but the speech service returned no text. Try speaking closer to the mic and pausing briefly before pressing Stop.`;
 }

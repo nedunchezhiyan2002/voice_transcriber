@@ -18,7 +18,11 @@ import { attachTranscribeWs } from './ws/transcribe.handler.js';
 
 const env = loadEnv();
 const isProd = env.NODE_ENV === 'production';
-const logger = createLogger(env.LOG_LEVEL, !isProd && (await canPrettyPrint()));
+const logger = createLogger(env.LOG_LEVEL, {
+  pretty: !isProd && (await canPrettyPrint()),
+  // In development, keep a JSON log file next to the repo for debugging sessions after the fact.
+  file: env.LOG_FILE ?? (isProd ? undefined : join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'logs', 'dev.log')),
+});
 
 const pool = createPool(env);
 pool.on('error', (err) => logger.error({ err }, 'idle postgres client error'));

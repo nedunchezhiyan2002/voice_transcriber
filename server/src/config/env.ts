@@ -16,6 +16,8 @@ const EnvSchema = z.object({
   PORT: z.coerce.number().int().positive().default(8080),
   HOST: z.string().default('0.0.0.0'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  /** Also write JSON logs to this file. Defaults to logs/dev.log in development. */
+  LOG_FILE: z.string().trim().optional().transform((v) => (v ? v : undefined)),
 
   DATABASE_URL: z.string().default('postgres://vaani:vaani@localhost:5432/vaani'),
   DATABASE_SSL: bool.default(false),
