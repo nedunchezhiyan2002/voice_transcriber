@@ -105,7 +105,17 @@ class GeminiLiveSession implements STTSession {
   /** Set when finish() starts flushing; used to detect the trailing transcript. */
   private flushStarted = 0;
   /** What Gemini sent during the session, logged on close for troubleshooting. */
-  private readonly stats = { messages: 0, inputTranscriptions: 0, interimTranscriptions: 0, modelTurnChunks: 0, turnCompletes: 0 };
+  private readonly stats = {
+    messages: 0,
+    voiceActivity: 0,
+    inputTranscriptions: 0,
+    interimTranscriptions: 0,
+    modelTurnChunks: 0,
+    turnCompletes: 0,
+    bytesSent: 0,
+    bytesDropped: 0,
+    pendingBytesAtClose: 0,
+  };
   private transcriptAfterFlush = false;
   private turnEndedAfterFlush = false;
   private readonly mimeType: string;
@@ -215,6 +225,7 @@ class GeminiLiveSession implements STTSession {
 
   private handleMessage(msg: LiveServerMessage) {
     this.stats.messages++;
+    if (msg.voiceActivity || msg.voiceActivityDetectionSignal) this.stats.voiceActivity++;
     if (msg.serverContent?.inputTranscription?.text) this.stats.inputTranscriptions++;
     if (msg.serverContent?.interimInputTranscription?.text) this.stats.interimTranscriptions++;
     if (msg.serverContent?.modelTurn) this.stats.modelTurnChunks++;
@@ -304,7 +315,12 @@ class GeminiLiveSession implements STTSession {
   }
 
   private sendNow(pcm: Buffer) {
-    this.live?.sendRealtimeInput({ audio: { data: pcm.toString('base64'), mimeType: this.mimeType } });
+    if (!this.live) {
+      this.stats.bytesDropped += pcm.length;
+      return;
+    }
+    this.live.sendRealtimeInput({ audio: { data: pcm.toString('base64'), mimeType: this.mimeType } });
+    this.stats.bytesSent += pcm.length;
   }
 
   sendAudio(pcm: Buffer) {
@@ -363,6 +379,7 @@ class GeminiLiveSession implements STTSession {
     this.closed = true;
     this.closing = true;
     clearTimeout(this.idleTimer);
+    this.stats.pendingBytesAtClose = this.pendingBytes;
     this.logger.info({ model: this.config.model, language: this.options.language, ...this.stats }, 'gemini live session summary');
     this.pending = [];
     try {

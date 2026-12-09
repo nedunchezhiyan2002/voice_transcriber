@@ -4,7 +4,9 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import type { Logger } from '../lib/logger.js';
 import { detectLanguage, mergeLanguages, type DetectedLanguage } from '../lib/text.js';
-import { pcm16Rms } from '../lib/wav.js';
+import { pcm16Rms, pcm16ToWav } from '../lib/wav.js';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { ProviderRegistry } from '../services/stt/registry.js';
 import { STTError, type STTSession } from '../services/stt/types.js';
 import { ClientMessageSchema, type ClientMessage, type ServerMessage } from './protocol.js';
@@ -16,6 +18,8 @@ export interface TranscribeWsOptions {
   logger: Logger;
   isOriginAllowed: (origin: string | undefined, host: string | undefined) => boolean;
   maxSessionSeconds: number;
+  /** Development aid: save each session's received audio as WAV in this directory. */
+  debugAudioDir?: string;
   /** Heartbeat interval for detecting dead sockets. */
   heartbeatMs?: number;
 }
@@ -81,6 +85,21 @@ function handleConnection(ws: WebSocket, opts: TranscribeWsOptions) {
   let levelSum = 0;
   let frames = 0;
   let partials = 0;
+  const recorded: Buffer[] = [];
+  let recordedBytes = 0;
+  const saveDebugAudio = () => {
+    if (!opts.debugAudioDir || recordedBytes === 0) return;
+    try {
+      mkdirSync(opts.debugAudioDir, { recursive: true });
+      const file = join(opts.debugAudioDir, `${sessionId}.wav`);
+      writeFileSync(file, pcm16ToWav(Buffer.concat(recorded), sampleRate));
+      log.info({ file }, 'saved session audio (development only)');
+    } catch (err) {
+      log.warn({ err: (err as Error).message }, 'could not save session audio');
+    }
+    recorded.length = 0;
+    recordedBytes = 0;
+  };
   const diagnostics = () => ({
     audioSeconds: durationSeconds(),
     peakLevel: Math.round(peakLevel * 1000) / 1000,
@@ -108,6 +127,7 @@ function handleConnection(ws: WebSocket, opts: TranscribeWsOptions) {
     session = undefined;
     const stats = diagnostics();
     log.info(stats, 'transcription session finished');
+    saveDebugAudio();
     send({ type: 'stopped', durationSeconds: durationSeconds(), language: mergeLanguages(languages), stats });
     state = 'closed';
     if (ws.readyState === ws.OPEN) ws.close(1000, 'stopped');
@@ -182,6 +202,10 @@ function handleConnection(ws: WebSocket, opts: TranscribeWsOptions) {
       peakLevel = Math.max(peakLevel, level);
       levelSum += level;
       frames++;
+      if (opts.debugAudioDir && recordedBytes < sampleRate * 2 * 600) {
+        recorded.push(buf);
+        recordedBytes += buf.length;
+      }
       session.sendAudio(buf);
       if (durationSeconds() >= opts.maxSessionSeconds) {
         sendError('session_limit', `Maximum session length of ${opts.maxSessionSeconds}s reached`, false);

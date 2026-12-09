@@ -80,6 +80,7 @@ const closeWs = attachTranscribeWs(server, {
   // Browsers always send Origin on WS upgrades: allow same-host pages plus configured origins.
   isOriginAllowed: (origin, host) => origins.isAllowed(origin, host),
   maxSessionSeconds: env.MAX_SESSION_SECONDS,
+  debugAudioDir: isProd ? undefined : join(here, '..', '..', 'logs', 'audio'),
 });
 
 server.listen(env.PORT, env.HOST, () => {
