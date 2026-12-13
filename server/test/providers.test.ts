@@ -17,27 +17,53 @@ function recorder() {
   return { log, events };
 }
 
-/** Simulates the SDK's `ai.live.connect` so the session's message handling can be driven directly. */
+interface FakeConn {
+  params: { model: string; config?: Record<string, unknown> };
+  sent: Array<Record<string, unknown>>;
+  closed: boolean;
+  emit: (m: Partial<LiveServerMessage>) => void;
+}
+
+/** Simulates the SDK's `ai.live.connect`; every connection is recorded so segments can be driven directly. */
 function fakeGemini() {
-  const sent: unknown[] = [];
-  let callbacks: { onmessage: (m: LiveServerMessage) => void; onclose?: ((e: { code: number; reason: string }) => void) | null } | undefined;
-  let connectParams: { model: string; config?: Record<string, unknown> } | undefined;
+  const conns: FakeConn[] = [];
   const client = {
     live: {
-      connect: vi.fn(async (params: { model: string; config?: Record<string, unknown>; callbacks: typeof callbacks }) => {
-        callbacks = params.callbacks;
-        connectParams = params;
-        setTimeout(() => callbacks!.onmessage({ setupComplete: {} } as LiveServerMessage), 5);
-        return { sendRealtimeInput: (p: unknown) => sent.push(p), close: vi.fn() };
-      }),
+      connect: vi.fn(
+        async (params: { model: string; config?: Record<string, unknown>; callbacks: { onmessage: (m: LiveServerMessage) => void } }) => {
+          const conn: FakeConn = { params, sent: [], closed: false, emit: (m) => params.callbacks.onmessage(m as LiveServerMessage) };
+          conns.push(conn);
+          setTimeout(() => conn.emit({ setupComplete: {} }), 5);
+          return {
+            sendRealtimeInput: (p: Record<string, unknown>) => conn.sent.push(p),
+            close: () => {
+              conn.closed = true;
+            },
+          };
+        },
+      ),
     },
   } as unknown as LiveClient;
-  return {
-    client,
-    sent,
-    emit: (m: Partial<LiveServerMessage>) => callbacks!.onmessage(m as LiveServerMessage),
-    params: () => connectParams!,
-  };
+  return { client, conns };
+}
+
+const SR = 16000;
+/** 100 ms of 16 kHz PCM: a loud tone ("speech") or digital silence. */
+const loud = () => {
+  const b = Buffer.alloc(SR / 5);
+  for (let i = 0; i < SR / 10; i++) b.writeInt16LE(Math.round(Math.sin(i / 3) * 6000), i * 2);
+  return b;
+};
+const silence = () => Buffer.alloc(SR / 5);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const audioOf = (c: FakeConn) => c.sent.filter((m) => 'audio' in m).length;
+const kinds = (c: FakeConn) => c.sent.map((m) => Object.keys(m)[0]).filter((k, i, a) => k !== 'audio' || a[i - 1] !== 'audio');
+
+function geminiWith(fake: ReturnType<typeof fakeGemini>) {
+  return new GeminiLiveProvider(
+    { apiKey: 'k', model: 'gemini-3.8-live', apiVersion: 'v1alpha', responseModality: 'AUDIO', createClient: () => fake.client },
+    logger,
+  );
 }
 
 describe('GeminiLiveProvider', () => {
@@ -49,112 +75,124 @@ describe('GeminiLiveProvider', () => {
     expect(registry.list().find((x) => x.id === 'gemini')).toMatchObject({ available: false });
   });
 
-  it('configures input transcription with language hints and streams base64 PCM', async () => {
+  it('connects with manual activity detection and language hints, and does not send silence', async () => {
     const fake = fakeGemini();
     const { events, log } = recorder();
-    const p = new GeminiLiveProvider(
-      { model: 'gemini-3.8-live', apiVersion: 'v1alpha', responseModality: 'AUDIO', createClient: () => fake.client },
-      logger,
-    );
-    const session = await p.startSession({ language: 'auto', sampleRate: 16000 }, events);
-    expect(fake.params().model).toBe('gemini-3.8-live');
-    expect(fake.params().config).toMatchObject({
+    const session = await geminiWith(fake).startSession({ language: 'auto', sampleRate: SR }, events);
+    expect(log).toEqual([['status', 'connecting'], ['status', 'ready']]);
+    expect(fake.conns).toHaveLength(1);
+    expect(fake.conns[0]!.params.model).toBe('gemini-3.8-live');
+    expect(fake.conns[0]!.params.config).toMatchObject({
       inputAudioTranscription: { languageCodes: ['en-IN', 'hi-IN'] },
+      realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
       responseModalities: ['AUDIO'],
     });
-    expect(log).toEqual([['status', 'connecting'], ['status', 'ready']]);
 
-    session.sendAudio(Buffer.from([1, 0, 2, 0]));
-    expect(fake.sent).toEqual([{ audio: { data: Buffer.from([1, 0, 2, 0]).toString('base64'), mimeType: 'audio/pcm;rate=16000' } }]);
+    for (let i = 0; i < 10; i++) session.sendAudio(silence());
+    await sleep(20);
+    expect(fake.conns[0]!.sent).toEqual([]);
+
+    session.sendAudio(loud());
+    await sleep(20);
+    const first = fake.conns[0]!;
+    expect(first.sent[0]).toEqual({ activityStart: {} });
+    // up to 400 ms of pre-roll, then the voiced chunk, as base64 PCM with the sample rate
+    expect(audioOf(first)).toBe(5);
+    expect(first.sent.at(-1)).toEqual({ audio: { data: loud().toString('base64'), mimeType: 'audio/pcm;rate=16000' } });
+    // the next segment's connection is opened in advance
+    expect(fake.conns).toHaveLength(2);
     session.close();
   });
 
-  it('assembles interim and committed transcription into partials and finals', async () => {
+  it('cuts a segment at a pause, then emits its transcript with the detected language', async () => {
     const fake = fakeGemini();
     const { events, log } = recorder();
-    const p = new GeminiLiveProvider(
-      { apiKey: 'k', model: 'm', apiVersion: 'v1alpha', responseModality: 'AUDIO', createClient: () => fake.client },
-      logger,
-    );
-    const session = await p.startSession({ language: 'hi', sampleRate: 16000 }, events);
+    const session = await geminiWith(fake).startSession({ language: 'hi', sampleRate: SR }, events);
     log.length = 0;
+    for (let i = 0; i < 30; i++) session.sendAudio(loud()); // 3 s of speech
+    await sleep(20);
+    session.sendAudio(silence());
+    session.sendAudio(silence()); // 200 ms pause closes the segment
+    const seg = fake.conns[0]!;
+    expect(seg.sent.at(-1)).toEqual({ activityEnd: {} });
 
-    fake.emit({ serverContent: { interimInputTranscription: { text: 'मैं कल' } } });
-    fake.emit({ serverContent: { inputTranscription: { text: 'मैं कल', languageCode: 'hi-IN' } } });
-    fake.emit({ serverContent: { interimInputTranscription: { text: 'office' } } });
-    fake.emit({ serverContent: { inputTranscription: { text: ' office जाऊँगा', finished: true } } });
-    fake.emit({ serverContent: { inputTranscription: { text: 'Second' } } });
-    fake.emit({ serverContent: { turnComplete: true } });
-
-    expect(log).toEqual([
-      ['partial', 'मैं कल'],
-      ['partial', 'मैं कल'],
-      ['partial', 'मैं कल office'],
-      ['final', 'मैं कल office जाऊँगा', 'hi'],
-      ['partial', 'Second'],
-      ['final', 'Second', 'hi'],
-    ]);
-
-    // pause signals end of the audio stream so Gemini flushes its transcription
-    session.pause();
-    expect(fake.sent.at(-1)).toEqual({ audioStreamEnd: true });
+    seg.emit({ serverContent: { inputTranscription: { text: 'मैं कल', languageCode: 'hi-IN' } } });
+    seg.emit({ serverContent: { inputTranscription: { text: ' office जाऊँगा' } } });
+    expect(log).toEqual([['partial', 'मैं कल'], ['partial', 'मैं कल office जाऊँगा']]);
+    seg.emit({ serverContent: { modelTurn: { parts: [] } } }); // the model replying ⇒ transcript complete
+    await sleep(500);
+    expect(log.at(-1)).toEqual(['final', 'मैं कल office जाऊँगा', 'hi']);
+    expect(seg.closed).toBe(true);
     session.close();
   });
 
-  it('finalizes trailing words on finish()', async () => {
+  it('forces a cut on continuous audio and uses a fresh connection per segment, emitting in order', async () => {
     const fake = fakeGemini();
     const { events, log } = recorder();
-    const p = new GeminiLiveProvider(
-      { apiKey: 'k', model: 'm', apiVersion: 'v1alpha', responseModality: 'TEXT', createClient: () => fake.client },
-      logger,
-    );
-    const session = await p.startSession({ language: 'en', sampleRate: 16000 }, events);
-    fake.emit({ serverContent: { inputTranscription: { text: 'trailing words' } } });
-    await session.finish();
-    expect(log.at(-1)).toEqual(['final', 'trailing words', undefined]);
-    expect(fake.sent).toContainEqual({ audioStreamEnd: true });
+    const session = await geminiWith(fake).startSession({ language: 'en', sampleRate: SR }, events);
+    for (let i = 0; i < 90; i++) session.sendAudio(loud()); // 9 s without a pause
+    await sleep(20);
+    expect(kinds(fake.conns[0]!)).toEqual(['activityStart', 'audio', 'activityEnd']);
+    for (let i = 0; i < 10; i++) session.sendAudio(loud());
+    await sleep(20);
+    expect(kinds(fake.conns[1]!)).toEqual(['activityStart', 'audio']);
+    expect(audioOf(fake.conns[0]!) + audioOf(fake.conns[1]!)).toBe(100);
+
+    // the second segment answers first, but finals keep the spoken order
+    session.pause();
+    fake.conns[1]!.emit({ serverContent: { inputTranscription: { text: 'second' }, turnComplete: true } });
+    await sleep(450);
+    expect(log.filter((e) => e[0] === 'final')).toEqual([]);
+    fake.conns[0]!.emit({ serverContent: { inputTranscription: { text: 'first' }, turnComplete: true } });
+    await sleep(450);
+    expect(log.filter((e) => e[0] === 'final')).toEqual([
+      ['final', 'first', undefined],
+      ['final', 'second', undefined],
+    ]);
+    session.close();
   });
 
-  it('on stop, sends trailing silence then waits for the late transcription of the last phrase', async () => {
+  it('on stop, ends the segment and waits for the late transcription of the last phrase', async () => {
     const fake = fakeGemini();
     const { events, log } = recorder();
-    const p = new GeminiLiveProvider(
-      { apiKey: 'k', model: 'm', apiVersion: 'v1alpha', responseModality: 'AUDIO', createClient: () => fake.client },
-      logger,
-    );
-    const session = await p.startSession({ language: 'auto', sampleRate: 16000 }, events);
-    session.sendAudio(Buffer.alloc(3200, 1));
-    fake.sent.length = 0;
-
+    const session = await geminiWith(fake).startSession({ language: 'auto', sampleRate: SR }, events);
+    for (let i = 0; i < 12; i++) session.sendAudio(loud());
+    await sleep(20);
     const started = Date.now();
     const finishing = session.finish();
-    // 1 s of zeroed 16 kHz PCM (10 × 100 ms) precedes the end-of-stream signal.
-    const silence = fake.sent.slice(0, -1) as Array<{ audio: { data: string } }>;
-    expect(silence).toHaveLength(10);
-    expect(silence.every((m) => Buffer.from(m.audio.data, 'base64').equals(Buffer.alloc(3200)))).toBe(true);
-    expect(fake.sent.at(-1)).toEqual({ audioStreamEnd: true });
-
-    // Gemini delivers the last phrase ~1.5 s after the stream ended (longer than the old 1.2 s window).
-    setTimeout(() => fake.emit({ serverContent: { inputTranscription: { text: 'are you okay' } } }), 1500);
+    expect(fake.conns[0]!.sent.at(-1)).toEqual({ activityEnd: {} });
+    setTimeout(() => fake.conns[0]!.emit({ serverContent: { inputTranscription: { text: 'are you okay' } } }), 1500);
     await finishing;
     expect(log.filter((e) => e[0] === 'final')).toEqual([['final', 'are you okay', undefined]]);
-    expect(Date.now() - started).toBeLessThan(6500);
+    // 1.5 s + 1.2 s settle, well below the 6.5 s cap
+    expect(Date.now() - started).toBeLessThan(3500);
+    expect(fake.conns.every((c) => c.closed)).toBe(true);
   });
 
-  it('finishes promptly once the turn completes after stop', async () => {
+  it('finishes promptly once the model starts its turn after stop', async () => {
     const fake = fakeGemini();
-    const p = new GeminiLiveProvider(
-      { apiKey: 'k', model: 'm', apiVersion: 'v1alpha', responseModality: 'AUDIO', createClient: () => fake.client },
-      logger,
-    );
-    const session = await p.startSession({ language: 'auto', sampleRate: 16000 }, recorder().events);
+    const session = await geminiWith(fake).startSession({ language: 'auto', sampleRate: SR }, recorder().events);
+    session.sendAudio(loud());
+    await sleep(20);
     const started = Date.now();
     const finishing = session.finish();
-    setTimeout(() => fake.emit({ serverContent: { turnComplete: true } }), 200);
+    setTimeout(() => fake.conns[0]!.emit({ serverContent: { inputTranscription: { text: 'hi' }, modelTurn: { parts: [] } } }), 200);
     await finishing;
-    // 200 ms + 800 ms settle, well below the 2.5 s no-activity fallback.
-    expect(Date.now() - started).toBeLessThan(1800);
+    expect(Date.now() - started).toBeLessThan(1000);
   });
+
+  it('finishes immediately when nothing was said', async () => {
+    const fake = fakeGemini();
+    const { events, log } = recorder();
+    const session = await geminiWith(fake).startSession({ language: 'auto', sampleRate: SR }, events);
+    for (let i = 0; i < 20; i++) session.sendAudio(silence());
+    const started = Date.now();
+    await session.finish();
+    expect(Date.now() - started).toBeLessThan(200);
+    expect(log.filter((e) => e[0] === 'final')).toEqual([]);
+    expect(fake.conns[0]!.sent).toEqual([]);
+  });
+
 
   it('rejects when the server closes before setup completes', async () => {
     const client = {

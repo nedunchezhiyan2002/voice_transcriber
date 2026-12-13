@@ -22,6 +22,14 @@ const EnvSchema = z.object({
   DATABASE_URL: z.string().default('postgres://vaani:vaani@localhost:5432/vaani'),
   DATABASE_SSL: bool.default(false),
   DATABASE_POOL_MAX: z.coerce.number().int().positive().default(10),
+  /**
+   * Public DNS servers to try when the OS resolver cannot resolve the database host (some networks,
+   * e.g. phone hotspots, refuse cloud DB hostnames). Comma separated; set to "off" to disable.
+   */
+  DATABASE_DNS_FALLBACK: z
+    .string()
+    .default('1.1.1.1,8.8.8.8')
+    .transform((v) => (['', 'off', 'false', 'none'].includes(v.trim().toLowerCase()) ? [] : v.split(',').map((s) => s.trim()).filter(Boolean))),
   RUN_MIGRATIONS_ON_START: bool.default(true),
 
   /** Comma separated list of allowed browser origins. Empty = same-origin only (plus any origin in development). */

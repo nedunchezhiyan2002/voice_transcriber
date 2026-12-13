@@ -1,6 +1,7 @@
 import { GoogleGenAI, Modality, type LiveConnectConfig, type LiveServerMessage, type Session } from '@google/genai';
 import type { Logger } from '../../lib/logger.js';
 import { normalizeLanguageCode, type DetectedLanguage } from '../../lib/text.js';
+import { pcm16Rms } from '../../lib/wav.js';
 import {
   STTError,
   type LanguageHint,
@@ -40,23 +41,39 @@ const SYSTEM_INSTRUCTION = [
   'If you are required to produce any output, produce nothing.',
 ].join(' ');
 
-/** Silence (no new transcription) after which an in-progress utterance is finalized. */
-const UTTERANCE_IDLE_MS = 1800;
-/**
- * Silence appended when the user stops or pauses. Gemini only emits input transcription once
- * its own VAD closes the utterance; without trailing silence, words spoken right before
- * Stop were sometimes never transcribed (measured with gemini-3.8-live).
+/*
+ * Why one Live connection per utterance:
+ * Gemini Live is a conversation API. Its input transcription is emitted per user turn, and with
+ * its own voice-activity detection a turn only ends after a clear pause. On continuous audio
+ * (a video or song playing, background noise) the turn never ends, and while the model is
+ * generating its reply the following turns are not transcribed: an 86 s recording produced two
+ * fragments. We therefore segment the audio ourselves (manual activityStart/activityEnd) and send
+ * each segment over its own short-lived connection, with the next connection opened in advance.
+ * Measured on the same recording: 11 of 13 segments transcribed, ~1 s after each segment ended.
  */
-const TAIL_SILENCE_MS = 1000;
-/** After Stop: once trailing transcription has arrived, wait this long for further fragments. */
-const FLUSH_SETTLE_MS = 800;
-/** After Stop: if nothing arrives at all, give up after this much inactivity. */
-const FLUSH_IDLE_MS = 2500;
-/** Hard cap; must stay below the client's 8 s stop timeout. */
+
+/** A segment is closed at the first quiet moment after this much audio… */
+const SEGMENT_MIN_MS = 3000;
+/** …or forcibly at this length when the audio never goes quiet. */
+const SEGMENT_MAX_MS = 9000;
+/** Quiet audio needed after SEGMENT_MIN_MS to close a segment. */
+const QUIET_CUT_MS = 200;
+/** Audio kept from before a segment starts, so the first syllable is not clipped. */
+const PRE_ROLL_MS = 400;
+/** Absolute RMS floors for "sound" and "quiet" (0..1 scale); scaled up in noisy rooms. */
+const VOICE_RMS_MIN = 0.005;
+const QUIET_RMS_MIN = 0.012;
+/** After a segment ends: once text has arrived, wait this long for further fragments. */
+const RESULT_SETTLE_MS = 1200;
+/** After the model starts its turn, the segment's transcription is complete; small grace period. */
+const RESULT_TURN_GRACE_MS = 300;
+/** Give up on a segment's transcription after this long. */
+const RESULT_MAX_MS = 6000;
+/** finish() hard cap; must stay below the client's 8 s stop timeout. */
 const FLUSH_MAX_MS = 6500;
-const MAX_RECONNECTS = 3;
-/** Audio buffered while (re)connecting: 10 s of 16 kHz 16-bit mono. */
-const MAX_PENDING_BYTES = 16000 * 2 * 10;
+const CONNECT_TIMEOUT_MS = 15_000;
+/** Audio buffered per segment while its connection is still opening: 10 s. */
+const MAX_BUFFERED_MS = 10_000;
 
 export class GeminiLiveProvider implements STTProvider {
   readonly id = 'gemini' as const;
@@ -85,40 +102,60 @@ export class GeminiLiveProvider implements STTProvider {
   }
 }
 
+/** One Live API WebSocket, resolved once the server acknowledged setup. */
+interface LiveConn {
+  live: Session;
+  dead: boolean;
+  onMessage?: (msg: LiveServerMessage) => void;
+}
+
+interface Segment {
+  id: number;
+  conn?: LiveConn;
+  /** Audio received before the connection was ready. */
+  buffered: Buffer[];
+  bufferedMs: number;
+  audioMs: number;
+  quietMs: number;
+  text: string;
+  language?: DetectedLanguage;
+  endedAt?: number;
+  lastTextAt?: number;
+  turnAt?: number;
+  done: boolean;
+}
+
 class GeminiLiveSession implements STTSession {
-  private live?: Session;
-  private ready = false;
   private closing = false;
   private closed = false;
-  private reconnects = 0;
-  private resumeHandle?: string;
-  private pending: Buffer[] = [];
-  private pendingBytes = 0;
-
-  /** Finalized transcription chunks of the current utterance. */
-  private committed = '';
-  /** Low-latency hypothesis for the not-yet-committed tail. */
-  private interim = '';
-  private language?: DetectedLanguage;
-  private idleTimer?: NodeJS.Timeout;
-  private lastActivity = Date.now();
-  /** Set when finish() starts flushing; used to detect the trailing transcript. */
-  private flushStarted = 0;
-  /** What Gemini sent during the session, logged on close for troubleshooting. */
-  private readonly stats = {
-    messages: 0,
-    voiceActivity: 0,
-    inputTranscriptions: 0,
-    interimTranscriptions: 0,
-    modelTurnChunks: 0,
-    turnCompletes: 0,
-    bytesSent: 0,
-    bytesDropped: 0,
-    pendingBytesAtClose: 0,
-  };
-  private transcriptAfterFlush = false;
-  private turnEndedAfterFlush = false;
+  /** Pre-opened connection for the next segment. */
+  private spare?: Promise<LiveConn | undefined>;
+  private readonly openConns = new Set<LiveConn>();
+  private active?: Segment;
+  /** Segments whose transcript has not been emitted yet, in order. */
+  private readonly queue: Segment[] = [];
+  private nextId = 0;
+  private preRoll: Buffer[] = [];
+  private preRollMs = 0;
+  private noiseFloor = 0.003;
+  private ticker?: NodeJS.Timeout;
+  private lastPartial = '';
+  private connectFailuresInARow = 0;
   private readonly mimeType: string;
+  private readonly bytesPerMs: number;
+  /** What happened during the session, logged on close for troubleshooting. */
+  private readonly stats = {
+    segments: 0,
+    segmentsWithText: 0,
+    segmentsTimedOut: 0,
+    connections: 0,
+    connectFailures: 0,
+    maxOpenConnections: 0,
+    modelTurnChunks: 0,
+    bytesSent: 0,
+    bytesSkippedSilent: 0,
+    bytesDropped: 0,
+  };
 
   constructor(
     private readonly ai: LiveClient,
@@ -128,6 +165,7 @@ class GeminiLiveSession implements STTSession {
     private readonly logger: Logger,
   ) {
     this.mimeType = `audio/pcm;rate=${options.sampleRate}`;
+    this.bytesPerMs = (options.sampleRate * 2) / 1000;
   }
 
   private buildConfig(): LiveConnectConfig {
@@ -135,30 +173,47 @@ class GeminiLiveSession implements STTSession {
       responseModalities: [this.config.responseModality === 'TEXT' ? Modality.TEXT : Modality.AUDIO],
       systemInstruction: SYSTEM_INSTRUCTION,
       inputAudioTranscription: { languageCodes: LANGUAGE_CODES[this.options.language] },
-      realtimeInputConfig: { automaticActivityDetection: { silenceDurationMs: 600, prefixPaddingMs: 120 } },
-      // Sliding-window compression lifts the default audio session length limit.
-      contextWindowCompression: { slidingWindow: {} },
-      sessionResumption: this.resumeHandle ? { handle: this.resumeHandle } : {},
+      // We mark utterances ourselves (see the note above SEGMENT_MIN_MS).
+      realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
     };
   }
 
-  /** Opens the Live WebSocket and resolves once the server acknowledged setup. */
-  open(): Promise<void> {
-    this.events.onStatus(this.reconnects > 0 ? 'reconnecting' : 'connecting');
-    this.ready = false;
+  /** Opens the first connection; rejects (e.g. bad key or model) before the session is used. */
+  async open(): Promise<void> {
+    this.events.onStatus('connecting');
+    const first = await this.connect();
+    this.spare = Promise.resolve(first);
+    this.ticker = setInterval(() => this.tick(), 100);
+    this.events.onStatus('ready');
+  }
 
-    return new Promise<void>((resolve, reject) => {
+  private connect(): Promise<LiveConn> {
+    return new Promise<LiveConn>((resolve, reject) => {
       let settled = false;
+      let conn: LiveConn | undefined;
+      let setupDone = false;
       const settle = (err?: STTError) => {
         if (settled) return;
         settled = true;
-        if (err) reject(err);
-        else resolve();
+        clearTimeout(timeout);
+        if (err) {
+          this.stats.connectFailures++;
+          reject(err);
+        } else resolve(conn!);
       };
-      const setupTimeout = setTimeout(
-        () => settle(new STTError('provider_timeout', 'Timed out connecting to Gemini Live')),
-        15_000,
-      );
+      const timeout = setTimeout(() => settle(new STTError('provider_timeout', 'Timed out connecting to Gemini Live')), CONNECT_TIMEOUT_MS);
+      const finishSetup = () => {
+        if (!conn || !setupDone || settled) return;
+        if (this.closed) {
+          conn.live.close();
+          settle(new STTError('provider_disconnected', 'session closed'));
+          return;
+        }
+        this.openConns.add(conn);
+        this.stats.connections++;
+        this.stats.maxOpenConnections = Math.max(this.stats.maxOpenConnections, this.openConns.size);
+        settle();
+      };
 
       this.ai.live
         .connect({
@@ -167,210 +222,246 @@ class GeminiLiveSession implements STTSession {
           callbacks: {
             onmessage: (msg: LiveServerMessage) => {
               if (msg.setupComplete) {
-                clearTimeout(setupTimeout);
-                this.ready = true;
-                this.events.onStatus('ready');
-                this.flushPending();
-                settle();
+                setupDone = true;
+                finishSetup();
               }
-              this.handleMessage(msg);
+              if (msg.serverContent?.modelTurn) this.stats.modelTurnChunks++;
+              conn?.onMessage?.(msg);
             },
-            onerror: (e: { message?: string }) => {
-              this.logger.warn({ err: e.message }, 'gemini live socket error');
-            },
+            onerror: (e: { message?: string }) => this.logger.warn({ err: e.message }, 'gemini live socket error'),
             onclose: (e: { code?: number; reason?: string }) => {
-              clearTimeout(setupTimeout);
-              const wasReady = this.ready;
-              this.ready = false;
-              this.logger.info({ code: e.code, reason: e.reason }, 'gemini live socket closed');
-              if (!settled) {
-                settle(new STTError('provider_rejected', describeClose(e.code, e.reason)));
-                return;
+              if (conn) {
+                conn.dead = true;
+                this.openConns.delete(conn);
               }
-              if (!this.closing && !this.closed && wasReady) void this.reconnect(describeClose(e.code, e.reason));
+              if (!settled) settle(new STTError('provider_rejected', describeClose(e.code, e.reason)));
+              else if (e.code && e.code !== 1000) this.logger.info({ code: e.code, reason: e.reason }, 'gemini live socket closed');
             },
           },
         })
         .then((live) => {
-          this.live = live;
-          if (settled && !this.ready) live.close(); // timed out / rejected meanwhile
+          conn = { live, dead: false };
+          if (settled) live.close(); // timed out or rejected meanwhile
+          else finishSetup();
         })
-        .catch((err: unknown) => {
-          clearTimeout(setupTimeout);
-          settle(new STTError('provider_connect_failed', `Could not connect to Gemini Live: ${(err as Error).message}`));
-        });
+        .catch((err: unknown) => settle(new STTError('provider_connect_failed', `Could not connect to Gemini Live: ${(err as Error).message}`)));
     });
   }
 
-  private async reconnect(reason: string) {
-    if (this.reconnects >= MAX_RECONNECTS) {
-      this.events.onError(new STTError('provider_disconnected', `Gemini Live disconnected: ${reason}`));
+  /** Opens the next spare connection in the background; failures resolve to undefined. */
+  private prewarm() {
+    if (this.closing) return;
+    this.spare = this.connect().catch((err: STTError) => {
+      this.logger.warn({ err: err.message }, 'could not pre-open gemini live connection');
+      return undefined;
+    });
+  }
+
+  /** A live connection for a new segment: the spare if still usable, else a fresh one. */
+  private async takeConnection(): Promise<LiveConn> {
+    const spare = await this.spare;
+    this.prewarm();
+    if (spare && !spare.dead) return spare;
+    return this.connect();
+  }
+
+  // ---------------------------------------------------------------- audio in
+
+  sendAudio(pcm: Buffer) {
+    if (this.closed || this.closing || pcm.length === 0) return;
+    const ms = pcm.length / this.bytesPerMs;
+    const rms = pcm16Rms(pcm);
+    const voiceRms = Math.max(VOICE_RMS_MIN, this.noiseFloor * 2.5);
+    const quietRms = Math.max(QUIET_RMS_MIN, this.noiseFloor * 2);
+    this.trackNoiseFloor(rms);
+
+    if (!this.active) {
+      if (rms < voiceRms) {
+        // Silence between utterances is not sent; keep a little of it as pre-roll.
+        this.preRoll.push(pcm);
+        this.preRollMs += ms;
+        while (this.preRollMs - this.preRoll[0]!.length / this.bytesPerMs >= PRE_ROLL_MS) {
+          const dropped = this.preRoll.shift()!;
+          this.preRollMs -= dropped.length / this.bytesPerMs;
+          this.stats.bytesSkippedSilent += dropped.length;
+        }
+        return;
+      }
+      this.startSegment();
+    }
+
+    const seg = this.active!;
+    this.pushAudio(seg, pcm, ms);
+    seg.quietMs = rms < quietRms ? seg.quietMs + ms : 0;
+    if ((seg.audioMs >= SEGMENT_MIN_MS && seg.quietMs >= QUIET_CUT_MS) || seg.audioMs >= SEGMENT_MAX_MS) this.endSegment();
+  }
+
+  private trackNoiseFloor(rms: number) {
+    // Falls quickly to quiet levels, rises slowly, so speech does not count as noise.
+    this.noiseFloor = rms < this.noiseFloor ? this.noiseFloor * 0.7 + rms * 0.3 : this.noiseFloor + (rms - this.noiseFloor) * 0.002;
+  }
+
+  private startSegment() {
+    const seg: Segment = { id: this.nextId++, buffered: [], bufferedMs: 0, audioMs: 0, quietMs: 0, text: '', done: false };
+    this.stats.segments++;
+    this.active = seg;
+    this.queue.push(seg);
+    for (const chunk of this.preRoll) this.pushAudio(seg, chunk, chunk.length / this.bytesPerMs);
+    this.preRoll = [];
+    this.preRollMs = 0;
+
+    this.takeConnection()
+      .then((conn) => {
+        this.connectFailuresInARow = 0;
+        if (this.closed || seg.done) {
+          conn.live.close();
+          return;
+        }
+        seg.conn = conn;
+        conn.onMessage = (msg) => this.onSegmentMessage(seg, msg);
+        conn.live.sendRealtimeInput({ activityStart: {} });
+        for (const chunk of seg.buffered) this.sendNow(seg, chunk);
+        seg.buffered = [];
+        seg.bufferedMs = 0;
+        if (seg.endedAt) conn.live.sendRealtimeInput({ activityEnd: {} });
+      })
+      .catch((err: STTError) => {
+        this.stats.bytesDropped += seg.buffered.reduce((n, b) => n + b.length, 0);
+        seg.buffered = [];
+        seg.done = true;
+        this.flushQueue();
+        this.connectFailuresInARow++;
+        this.logger.warn({ err: err.message, segment: seg.id }, 'gemini live connection for segment failed');
+        // One failed segment is a hiccup; repeated failures mean the service is unreachable.
+        this.events.onError(new STTError('provider_disconnected', `Gemini Live: ${err.message}`, this.connectFailuresInARow >= 3));
+      });
+  }
+
+  private pushAudio(seg: Segment, pcm: Buffer, ms: number) {
+    seg.audioMs += ms;
+    if (seg.conn) {
+      this.sendNow(seg, pcm);
       return;
     }
-    this.reconnects++;
-    this.finalizeUtterance();
-    this.logger.info({ attempt: this.reconnects, resumable: !!this.resumeHandle }, 'reconnecting to gemini live');
-    try {
-      await new Promise((r) => setTimeout(r, 300 * this.reconnects));
-      if (this.closing || this.closed) return;
-      await this.open();
-    } catch (err) {
-      if (this.reconnects >= MAX_RECONNECTS) {
-        this.events.onError(err instanceof STTError ? err : new STTError('provider_disconnected', String(err)));
-      } else {
-        void this.reconnect((err as Error).message);
-      }
+    seg.buffered.push(pcm);
+    seg.bufferedMs += ms;
+    while (seg.bufferedMs > MAX_BUFFERED_MS && seg.buffered.length > 1) {
+      const dropped = seg.buffered.shift()!;
+      seg.bufferedMs -= dropped.length / this.bytesPerMs;
+      this.stats.bytesDropped += dropped.length;
     }
   }
 
-  private handleMessage(msg: LiveServerMessage) {
-    this.stats.messages++;
-    if (msg.voiceActivity || msg.voiceActivityDetectionSignal) this.stats.voiceActivity++;
-    if (msg.serverContent?.inputTranscription?.text) this.stats.inputTranscriptions++;
-    if (msg.serverContent?.interimInputTranscription?.text) this.stats.interimTranscriptions++;
-    if (msg.serverContent?.modelTurn) this.stats.modelTurnChunks++;
-    if (msg.serverContent?.turnComplete) this.stats.turnCompletes++;
-    if (msg.serverContent?.inputTranscription?.text) {
-      this.logger.debug({ text: msg.serverContent.inputTranscription.text }, 'gemini input transcription');
-    }
-    if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate.newHandle) {
-      this.resumeHandle = msg.sessionResumptionUpdate.newHandle;
-    }
-    if (msg.goAway) {
-      this.logger.info({ timeLeft: msg.goAway.timeLeft }, 'gemini live goAway received; rotating connection');
-      const old = this.live;
-      this.ready = false;
-      this.live = undefined;
-      void this.open()
-        .then(() => old?.close())
-        .catch((err: Error) => this.events.onError(new STTError('provider_disconnected', err.message)));
-      return;
-    }
-
-    const content = msg.serverContent;
-    if (!content) return;
-
-    if (content.interimInputTranscription?.text) {
-      this.interim = content.interimInputTranscription.text;
-      this.touch();
-      this.emitPartial();
-    }
-    const input = content.inputTranscription;
-    if (input) {
-      if (input.text) {
-        this.committed += input.text;
-        this.interim = '';
-        this.touch();
-      }
-      const lang = normalizeLanguageCode(input.languageCode);
-      if (lang) this.language = lang;
-      if (input.finished) this.finalizeUtterance();
-      else if (input.text) this.emitPartial();
-    }
-    if (this.flushStarted && input?.text) this.transcriptAfterFlush = true;
-    // The model's turn ending means the user's utterance was closed by server-side VAD.
-    if (content.turnComplete || content.generationComplete) {
-      if (this.flushStarted) {
-        this.turnEndedAfterFlush = true;
-        this.lastActivity = Date.now();
-      }
-      this.finalizeUtterance();
-    }
-  }
-
-  private currentText(): string {
-    const committed = this.committed.trim();
-    const interim = this.interim.trim();
-    if (!interim) return committed;
-    if (!committed) return interim;
-    // Some models send the interim hypothesis cumulatively for the whole utterance.
-    if (interim.startsWith(committed)) return interim;
-    return `${committed} ${interim}`;
-  }
-
-  private emitPartial() {
-    const text = this.currentText();
-    if (text) this.events.onPartial(text);
-  }
-
-  private touch() {
-    this.lastActivity = Date.now();
-    clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => this.finalizeUtterance(), UTTERANCE_IDLE_MS);
-  }
-
-  private finalizeUtterance() {
-    clearTimeout(this.idleTimer);
-    const text = this.currentText().replace(/\s+/g, ' ');
-    this.committed = '';
-    this.interim = '';
-    if (text) this.events.onFinal(text, this.language);
-  }
-
-  private flushPending() {
-    const chunks = this.pending;
-    this.pending = [];
-    this.pendingBytes = 0;
-    for (const c of chunks) this.sendNow(c);
-  }
-
-  private sendNow(pcm: Buffer) {
-    if (!this.live) {
+  private sendNow(seg: Segment, pcm: Buffer) {
+    if (!seg.conn || seg.conn.dead) {
       this.stats.bytesDropped += pcm.length;
       return;
     }
-    this.live.sendRealtimeInput({ audio: { data: pcm.toString('base64'), mimeType: this.mimeType } });
+    seg.conn.live.sendRealtimeInput({ audio: { data: pcm.toString('base64'), mimeType: this.mimeType } });
     this.stats.bytesSent += pcm.length;
   }
 
-  sendAudio(pcm: Buffer) {
-    if (this.closed || this.closing) return;
-    if (this.ready && this.live) {
-      this.sendNow(pcm);
-      return;
+  /** Marks the end of the active segment; its transcript arrives shortly after. */
+  private endSegment() {
+    const seg = this.active;
+    if (!seg) return;
+    this.active = undefined;
+    seg.endedAt = Date.now();
+    if (seg.conn && !seg.conn.dead) seg.conn.live.sendRealtimeInput({ activityEnd: {} });
+  }
+
+  // ---------------------------------------------------------------- results
+
+  private onSegmentMessage(seg: Segment, msg: LiveServerMessage) {
+    const content = msg.serverContent;
+    if (msg.goAway) this.logger.debug({ timeLeft: msg.goAway.timeLeft, segment: seg.id }, 'gemini live goAway');
+    if (!content || seg.done) return;
+    const input = content.inputTranscription;
+    if (input?.text) {
+      seg.text += input.text;
+      seg.lastTextAt = Date.now();
+      this.emitPartial();
     }
-    this.pending.push(pcm);
-    this.pendingBytes += pcm.length;
-    while (this.pendingBytes > MAX_PENDING_BYTES && this.pending.length > 1) {
-      this.pendingBytes -= this.pending.shift()!.length;
+    const lang = normalizeLanguageCode(input?.languageCode);
+    if (lang) seg.language = lang;
+    // The model starting (or finishing) its turn means the user's turn was fully transcribed.
+    if (seg.endedAt && !seg.turnAt && (input?.finished || content.modelTurn || content.turnComplete || content.generationComplete)) {
+      seg.turnAt = Date.now();
     }
   }
 
-  /** Closes the current utterance: trailing silence lets Gemini's VAD end it, then end the stream. */
-  private endOfSpeech() {
-    if (!this.ready || !this.live) return;
-    // Anything still buffered from a reconnect goes first.
-    this.flushPending();
-    const chunkBytes = (this.options.sampleRate * 2) / 10; // 100 ms
-    const chunks = Math.ceil(TAIL_SILENCE_MS / 100);
-    for (let i = 0; i < chunks; i++) this.sendNow(Buffer.alloc(chunkBytes));
-    this.live.sendRealtimeInput({ audioStreamEnd: true });
+  private tick() {
+    const now = Date.now();
+    let changed = false;
+    for (const seg of this.queue) {
+      if (seg.done || !seg.endedAt) continue;
+      const settled = seg.lastTextAt !== undefined && now - seg.lastTextAt >= RESULT_SETTLE_MS;
+      const turnDone = seg.turnAt !== undefined && now - seg.turnAt >= RESULT_TURN_GRACE_MS;
+      const timedOut = now - seg.endedAt >= RESULT_MAX_MS;
+      if (settled || turnDone || timedOut) {
+        if (timedOut && !settled && !turnDone) this.stats.segmentsTimedOut++;
+        this.completeSegment(seg);
+        changed = true;
+      }
+    }
+    if (changed) this.flushQueue();
   }
+
+  private completeSegment(seg: Segment) {
+    seg.done = true;
+    if (seg.text.trim()) this.stats.segmentsWithText++;
+    if (seg.conn) {
+      seg.conn.onMessage = undefined;
+      seg.conn.live.close();
+    }
+  }
+
+  /** Emits finished segments in order; later segments wait for earlier ones. */
+  private flushQueue() {
+    while (this.queue[0]?.done) {
+      const seg = this.queue.shift()!;
+      const text = seg.text.replace(/\s+/g, ' ').trim();
+      if (text) {
+        this.lastPartial = '';
+        this.events.onFinal(text, seg.language);
+      }
+    }
+    this.emitPartial();
+  }
+
+  private emitPartial() {
+    const text = this.queue
+      .map((s) => s.text)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text && text !== this.lastPartial) {
+      this.lastPartial = text;
+      this.events.onPartial(text);
+    }
+  }
+
+  // ---------------------------------------------------------------- lifecycle
 
   pause() {
-    this.endOfSpeech();
+    this.endSegment();
   }
 
   async finish() {
     if (this.closed) return;
     this.closing = true;
-    this.flushStarted = Date.now();
-    this.endOfSpeech();
+    this.endSegment();
     const started = Date.now();
-    this.lastActivity = Date.now();
-    // Wait for the trailing transcription (or end of turn) to arrive so the last words are not lost.
     await new Promise<void>((resolve) => {
-      const tick = setInterval(() => {
-        const now = Date.now();
-        const idle = now - this.lastActivity;
-        const gotTail = this.transcriptAfterFlush || this.turnEndedAfterFlush;
-        if ((gotTail && idle >= FLUSH_SETTLE_MS) || idle >= FLUSH_IDLE_MS || now - started >= FLUSH_MAX_MS) {
-          clearInterval(tick);
+      const wait = setInterval(() => {
+        if (this.queue.every((s) => s.done) || Date.now() - started >= FLUSH_MAX_MS) {
+          clearInterval(wait);
           resolve();
         }
       }, 50);
     });
-    this.finalizeUtterance();
+    for (const seg of this.queue) if (!seg.done) this.completeSegment(seg);
+    this.flushQueue();
     this.close();
   }
 
@@ -378,15 +469,17 @@ class GeminiLiveSession implements STTSession {
     if (this.closed) return;
     this.closed = true;
     this.closing = true;
-    clearTimeout(this.idleTimer);
-    this.stats.pendingBytesAtClose = this.pendingBytes;
+    clearInterval(this.ticker);
     this.logger.info({ model: this.config.model, language: this.options.language, ...this.stats }, 'gemini live session summary');
-    this.pending = [];
-    try {
-      this.live?.close();
-    } catch {
-      /* already closed */
+    for (const conn of this.openConns) {
+      try {
+        conn.live.close();
+      } catch {
+        /* already closed */
+      }
     }
+    this.openConns.clear();
+    void this.spare?.then((c) => c?.live.close());
   }
 }
 
