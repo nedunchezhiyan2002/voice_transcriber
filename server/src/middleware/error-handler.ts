@@ -6,6 +6,17 @@ export const notFoundHandler: RequestHandler = (req, _res, next) => {
   next(new HttpError(404, 'not_found', `Route ${req.method} ${req.path} not found`));
 };
 
+const DB_CONNECTION_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', '57P01', '57P03', '08006', '08001']);
+
+/** True for errors that mean PostgreSQL could not be reached (not a bad query). */
+export function isDatabaseUnavailable(err: unknown): boolean {
+  const e = err as { code?: string; errors?: Array<{ code?: string }>; message?: string };
+  if (!e) return false;
+  if (e.code && DB_CONNECTION_CODES.has(e.code)) return true;
+  if (Array.isArray(e.errors) && e.errors.some((x) => x.code && DB_CONNECTION_CODES.has(x.code))) return true;
+  return /timeout exceeded when trying to connect|Connection terminated/i.test(e.message ?? '');
+}
+
 export function errorHandler(logger: Logger): ErrorRequestHandler {
   return (err, req, res, _next) => {
     // Malformed JSON bodies from express.json()
@@ -19,6 +30,13 @@ export function errorHandler(logger: Logger): ErrorRequestHandler {
     }
     if (err instanceof HttpError) {
       res.status(err.status).json({ error: { code: err.code, message: err.message, details: err.details } });
+      return;
+    }
+    if (isDatabaseUnavailable(err)) {
+      logger.warn({ path: req.path, method: req.method }, 'request failed: database unavailable');
+      res.status(503).json({
+        error: { code: 'database_unavailable', message: 'The database is unavailable. Please try again shortly.' },
+      });
       return;
     }
     logger.error({ err, path: req.path, method: req.method }, 'unhandled error');

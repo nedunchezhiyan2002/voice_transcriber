@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Express } from 'express';
+import pg from 'pg';
 import { createTestApp } from './helpers.js';
 
 let app: Express;
@@ -231,6 +232,22 @@ describe('system endpoints', () => {
       url: 'http://kokoro:8880/v1/audio/speech',
       body: { model: 'kokoro', voice: 'af_heart', input: 'नमस्ते', response_format: 'mp3' },
     });
+  });
+
+  it('reports a clear 503 when PostgreSQL is unreachable', async () => {
+    // Port 1 refuses connections immediately.
+    const down = new pg.Pool({ connectionString: 'postgres://u:p@127.0.0.1:1/db', connectionTimeoutMillis: 2000 });
+    const { app: offline } = await createTestApp({ db: down });
+    const health = await request(offline).get('/api/health');
+    expect(health.status).toBe(503);
+    expect(health.body).toMatchObject({ status: 'degraded', database: 'down' });
+
+    const list = await request(offline).get('/api/transcriptions');
+    expect(list.status).toBe(503);
+    expect(list.body.error.code).toBe('database_unavailable');
+    const create = await request(offline).post('/api/transcriptions').send({ content: 'x' });
+    expect(create.status).toBe(503);
+    await down.end();
   });
 
   it('returns JSON 404 for unknown API routes', async () => {

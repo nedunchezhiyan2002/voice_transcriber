@@ -27,15 +27,35 @@ const logger = createLogger(env.LOG_LEVEL, {
 const pool = createPool(env);
 pool.on('error', (err) => logger.error({ err }, 'idle postgres client error'));
 
-if (env.RUN_MIGRATIONS_ON_START) {
+/**
+ * Applies migrations, retrying while PostgreSQL is unreachable so the server (and live
+ * transcription) still starts when the database comes up later. A failing migration
+ * script is a real bug, so that still stops the process.
+ */
+async function migrateWithRetry(attempt = 1): Promise<void> {
   try {
     const ran = await migratePool(pool);
     logger.info({ ran }, ran.length ? 'applied database migrations' : 'database schema up to date');
   } catch (err) {
-    logger.fatal({ err }, 'database migration failed – is PostgreSQL running and DATABASE_URL correct?');
-    process.exit(1);
+    if ((err as Error).message?.startsWith('Migration ')) {
+      logger.fatal({ err }, 'database migration script failed');
+      process.exit(1);
+    }
+    const delay = Math.min(30_000, 2000 * attempt);
+    logger.error(
+      { attempt, retryInSeconds: delay / 1000, reason: describeDbError(err) },
+      'database unavailable – is PostgreSQL running (docker compose up -d db) and DATABASE_URL correct? Retrying.',
+    );
+    setTimeout(() => void migrateWithRetry(attempt + 1), delay).unref();
   }
 }
+
+function describeDbError(err: unknown): string {
+  const e = err as { code?: string; message?: string; errors?: Array<{ code?: string }> };
+  return e.code ?? e.errors?.[0]?.code ?? e.message ?? String(err);
+}
+
+if (env.RUN_MIGRATIONS_ON_START) await migrateWithRetry();
 
 const registry = new ProviderRegistry(
   [
