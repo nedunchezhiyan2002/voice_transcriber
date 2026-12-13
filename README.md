@@ -248,9 +248,9 @@ The `Dockerfile` builds the client and server, and Express serves the SPA, API a
 
 **Render (Blueprint).**
 1. Push the repo to GitHub.
-2. In Render, choose **New → Blueprint** and select the repo. `render.yaml` creates a Docker web service plus a managed PostgreSQL database and wires up `DATABASE_URL`.
-3. Set `GEMINI_API_KEY` in the service's environment.
-4. Deploy. Migrations run on boot.
+2. In Render, choose **New → Blueprint** and select the repo. `render.yaml` creates one Docker web service. The database is external (Neon, free and non-expiring).
+3. When prompted, enter `DATABASE_URL` (the Neon pooled connection string) and `GEMINI_API_KEY`.
+4. Deploy. Migrations run on boot. On the free plan the service sleeps after 15 minutes without traffic, so the first request after that takes about a minute.
 
 **Railway.**
 1. Create a project and choose **Deploy from GitHub repo**. `railway.json` selects the Dockerfile and health check.
