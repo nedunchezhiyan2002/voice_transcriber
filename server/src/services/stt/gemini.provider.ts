@@ -69,6 +69,8 @@ const RESULT_SETTLE_MS = 1200;
 const RESULT_TURN_GRACE_MS = 300;
 /** Give up on a segment's transcription after this long. */
 const RESULT_MAX_MS = 6000;
+/** Phrases in a row that get no reply at all before the user is warned that Gemini is not responding. */
+const SILENT_REPLIES_BEFORE_WARNING = 3;
 /** finish() hard cap; must stay below the client's 8 s stop timeout. */
 const FLUSH_MAX_MS = 6500;
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -141,6 +143,9 @@ class GeminiLiveSession implements STTSession {
   private ticker?: NodeJS.Timeout;
   private lastPartial = '';
   private connectFailuresInARow = 0;
+  /** Consecutive phrases that timed out without any reply (no text, no model turn). */
+  private silentRepliesInARow = 0;
+  private warnedNoResponse = false;
   private readonly mimeType: string;
   private readonly bytesPerMs: number;
   /** What happened during the session, logged on close for troubleshooting. */
@@ -400,11 +405,35 @@ class GeminiLiveSession implements STTSession {
       const timedOut = now - seg.endedAt >= RESULT_MAX_MS;
       if (settled || turnDone || timedOut) {
         if (timedOut && !settled && !turnDone) this.stats.segmentsTimedOut++;
+        this.trackReply(seg, timedOut && !seg.text.trim() && seg.turnAt === undefined);
         this.completeSegment(seg);
         changed = true;
       }
     }
     if (changed) this.flushQueue();
+  }
+
+  /**
+   * Gemini sometimes accepts audio but answers nothing at all (seen when the Live service is degraded
+   * or the key's Live quota is used up). Tell the user instead of showing an empty transcript.
+   */
+  private trackReply(seg: Segment, silent: boolean) {
+    if (!silent) {
+      this.silentRepliesInARow = 0;
+      return;
+    }
+    this.silentRepliesInARow++;
+    if (this.silentRepliesInARow >= SILENT_REPLIES_BEFORE_WARNING && !this.warnedNoResponse) {
+      this.warnedNoResponse = true;
+      this.logger.warn({ segment: seg.id, silentReplies: this.silentRepliesInARow }, 'gemini live is not returning transcriptions');
+      this.events.onError(
+        new STTError(
+          'provider_no_response',
+          'Gemini is not returning any text right now (the service may be busy or the API quota used up). Try again later, or switch Engine to "Browser".',
+          false,
+        ),
+      );
+    }
   }
 
   private completeSegment(seg: Segment) {

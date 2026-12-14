@@ -181,6 +181,22 @@ describe('GeminiLiveProvider', () => {
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
+  it('warns (without stopping) when Gemini answers nothing for several phrases in a row', async () => {
+    const fake = fakeGemini();
+    const { events, log } = recorder();
+    const session = await geminiWith(fake).startSession({ language: 'auto', sampleRate: SR }, events);
+    for (let i = 0; i < 3; i++) {
+      session.sendAudio(loud());
+      session.pause(); // ends the phrase
+      await sleep(20);
+    }
+    // one phrase that did get a reply would reset the count; these three get nothing
+    await sleep(6400);
+    const errors = log.filter((e) => e[0] === 'error');
+    expect(errors).toEqual([['error', 'provider_no_response', false]]);
+    session.close();
+  }, 10_000);
+
   it('finishes immediately when nothing was said', async () => {
     const fake = fakeGemini();
     const { events, log } = recorder();
