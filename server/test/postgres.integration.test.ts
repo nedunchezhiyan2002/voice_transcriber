@@ -1,8 +1,7 @@
-import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { migratePool } from '../src/db/migrate.js';
-import { createTestApp } from './helpers.js';
+import { createTestApp, signedInAgent } from './helpers.js';
 
 /**
  * Runs against a real PostgreSQL when TEST_DATABASE_URL is set, e.g.
@@ -33,25 +32,30 @@ describe.skipIf(!url)('PostgreSQL integration', () => {
 
   it('runs the full CRUD lifecycle', async () => {
     const { app } = await createTestApp({ db: pool });
+    const user = await signedInAgent(app, 'pg-user@example.com');
+    const other = await signedInAgent(app, 'pg-other@example.com');
 
-    const created = await request(app)
+    const created = await user
       .post('/api/transcriptions')
       .send({ content: 'मुझे कल 100% meeting attend करनी है', provider: 'gemini', duration_seconds: 4.5 });
     expect(created.status).toBe(201);
     expect(created.body).toMatchObject({ language_detected: 'hi-en', duration_seconds: 4.5, word_count: 7 });
 
-    const search = await request(app).get('/api/transcriptions').query({ q: '100%' });
+    const search = await user.get('/api/transcriptions').query({ q: '100%' });
     expect(search.body.total).toBe(1);
-    const noWildcard = await request(app).get('/api/transcriptions').query({ q: '1_0' });
+    const noWildcard = await user.get('/api/transcriptions').query({ q: '1_0' });
     expect(noWildcard.body.total).toBe(0);
-    const ci = await request(app).get('/api/transcriptions').query({ q: 'MEETING', language: 'hi-en' });
+    const ci = await user.get('/api/transcriptions').query({ q: 'MEETING', language: 'hi-en' });
     expect(ci.body.total).toBe(1);
 
-    const patched = await request(app).patch(`/api/transcriptions/${created.body.id}`).send({ title: 'Kal ki meeting' });
+    const patched = await user.patch(`/api/transcriptions/${created.body.id}`).send({ title: 'Kal ki meeting' });
     expect(patched.status).toBe(200);
     expect(new Date(patched.body.updated_at).getTime()).toBeGreaterThan(new Date(created.body.updated_at).getTime());
 
-    expect((await request(app).delete(`/api/transcriptions/${created.body.id}`)).status).toBe(204);
-    expect((await request(app).get(`/api/transcriptions/${created.body.id}`)).status).toBe(404);
+    expect((await other.get(`/api/transcriptions/${created.body.id}`)).status).toBe(404);
+    expect((await other.get('/api/transcriptions')).body.total).toBe(0);
+
+    expect((await user.delete(`/api/transcriptions/${created.body.id}`)).status).toBe(204);
+    expect((await user.get(`/api/transcriptions/${created.body.id}`)).status).toBe(404);
   });
 });

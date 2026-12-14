@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { DataType, newDb } from 'pg-mem';
+import request from 'supertest';
+import type { Express } from 'express';
 import { createApp } from '../src/app.js';
 import { runMigrations } from '../src/db/migrate.js';
 import type { Queryable } from '../src/db/pool.js';
 import { createLogger } from '../src/lib/logger.js';
 import { PgTranscriptionRepository } from '../src/repositories/transcription.repository.js';
+import { PgUserRepository } from '../src/repositories/user.repository.js';
+import { AuthService } from '../src/services/auth.service.js';
 import { ProviderRegistry } from '../src/services/stt/registry.js';
 import type { STTProvider } from '../src/services/stt/types.js';
 import { TranscriptionService } from '../src/services/transcription.service.js';
@@ -32,16 +36,31 @@ export async function createTestDb(): Promise<Queryable> {
   return pool;
 }
 
-export async function createTestApp(opts: { providers?: STTProvider[]; tts?: Partial<TtsConfig>; db?: Queryable } = {}) {
+export async function createTestApp(
+  opts: { providers?: STTProvider[]; tts?: Partial<TtsConfig>; db?: Queryable; allowSignups?: boolean } = {},
+) {
   const db = opts.db ?? (await createTestDb());
+  const auth = new AuthService(new PgUserRepository(db), logger, { allowSignups: opts.allowSignups ?? true });
   const registry = new ProviderRegistry(opts.providers ?? [], 'gemini');
   const app = createApp({
     db,
     transcriptions: new TranscriptionService(new PgTranscriptionRepository(db)),
+    auth,
+    cookies: { secure: false, sameSite: 'lax' },
     registry,
     tts: new TtsService({ model: 'kokoro', voice: 'af_heart', ...opts.tts }),
     logger,
     isOriginAllowed: () => true,
   });
-  return { app, db, registry };
+  return { app, db, registry, auth };
+}
+
+let userCounter = 0;
+
+/** Registers a fresh account and returns a supertest agent that carries its session cookie. */
+export async function signedInAgent(app: Express, email = `user${++userCounter}@example.com`, password = 'correct horse battery') {
+  const agent = request.agent(app);
+  const res = await agent.post('/api/auth/register').send({ email, password });
+  if (res.status !== 201) throw new Error(`sign-up failed: ${res.status} ${JSON.stringify(res.body)}`);
+  return agent;
 }

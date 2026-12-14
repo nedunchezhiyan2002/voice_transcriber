@@ -32,6 +32,11 @@ const EnvSchema = z.object({
     .transform((v) => (['', 'off', 'false', 'none'].includes(v.trim().toLowerCase()) ? [] : v.split(',').map((s) => s.trim()).filter(Boolean))),
   RUN_MIGRATIONS_ON_START: bool.default(true),
 
+  /** Allow new accounts to be created. Set to false after creating your own account to close sign-ups. */
+  ALLOW_SIGNUPS: bool.default(true),
+  /** `lax` for same-site deployments; `none` when the frontend is on a different site (e.g. Vercel → Render). */
+  SESSION_COOKIE_SAMESITE: z.enum(['lax', 'none']).default('lax'),
+
   /** Comma separated list of allowed browser origins. Empty = same-origin only (plus any origin in development). */
   CORS_ORIGINS: z.string().default(''),
 

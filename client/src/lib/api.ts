@@ -1,4 +1,7 @@
-import type { AppConfig, DetectedLanguage, Paginated, ProviderId, Transcription } from './types';
+import type { AppConfig, DetectedLanguage, Paginated, ProviderId, Transcription, User } from './types';
+
+/** Fired when the server answers 401: the session expired or was signed out elsewhere. */
+export const UNAUTHORIZED_EVENT = 'vaani:unauthorized';
 
 /**
  * API base URL. Empty means same origin (Vite dev proxy or Express serving the build).
@@ -29,6 +32,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...init,
+      // Send the session cookie, also when the API is on another origin (VITE_API_URL).
+      credentials: 'include',
       headers: { ...(init.body ? { 'content-type': 'application/json' } : {}), ...init.headers },
     });
   } catch {
@@ -38,6 +43,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     const err = body?.error;
+    if (res.status === 401 && !path.startsWith('/api/auth/')) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     throw new ApiError(res.status, err?.code ?? 'http_error', err?.message ?? `Request failed (${res.status})`);
   }
   return body as T;
@@ -59,6 +65,12 @@ export interface CreateInput {
 }
 
 export const api = {
+  me: () => request<{ user: User | null }>('/api/auth/me'),
+  login: (email: string, password: string) =>
+    request<{ user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+  register: (email: string, password: string) =>
+    request<{ user: User }>('/api/auth/register', { method: 'POST', body: JSON.stringify({ email, password }) }),
+  logout: () => request<void>('/api/auth/logout', { method: 'POST' }),
   config: () => request<AppConfig>('/api/config'),
   health: () => request<{ status: string; database: string }>('/api/health'),
   list(params: ListParams) {
@@ -77,6 +89,7 @@ export const api = {
   async tts(text: string): Promise<Blob> {
     const res = await fetch(`${API_BASE}/api/tts`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ text }),
     });

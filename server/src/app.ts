@@ -7,9 +7,12 @@ import helmet from 'helmet';
 import { pinoHttp } from 'pino-http';
 import type { Queryable } from './db/pool.js';
 import type { Logger } from './lib/logger.js';
+import { requireAuth, type CookieSettings } from './middleware/auth.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
+import { authRouter } from './routes/auth.routes.js';
 import { configRouter, healthRouter, ttsRouter } from './routes/system.routes.js';
 import { transcriptionsRouter } from './routes/transcriptions.routes.js';
+import type { AuthService } from './services/auth.service.js';
 import type { ProviderRegistry } from './services/stt/registry.js';
 import type { TranscriptionService } from './services/transcription.service.js';
 import type { TtsService } from './services/tts/tts.service.js';
@@ -17,6 +20,9 @@ import type { TtsService } from './services/tts/tts.service.js';
 export interface AppDeps {
   db: Queryable;
   transcriptions: TranscriptionService;
+  auth: AuthService;
+  /** Session cookie attributes: Secure in production; SameSite=None only for a frontend on another site. */
+  cookies: CookieSettings;
   registry: ProviderRegistry;
   tts: TtsService;
   logger: Logger;
@@ -51,6 +57,7 @@ export function createApp(deps: AppDeps): Express {
     cors({
       origin: (origin, cb) => cb(null, deps.isOriginAllowed(origin)),
       methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+      credentials: true, // the session cookie, for a frontend hosted on another origin
       exposedHeaders: ['Location'],
       maxAge: 600,
     }),
@@ -71,8 +78,10 @@ export function createApp(deps: AppDeps): Express {
 
   app.use('/api/health', healthRouter(deps.db, deps.registry));
   app.use('/api/config', configRouter(deps.registry, deps.tts));
-  app.use('/api/tts', ttsRouter(deps.tts));
-  app.use('/api/transcriptions', transcriptionsRouter(deps.transcriptions));
+  app.use('/api/auth', authRouter(deps.auth, deps.cookies));
+  const signedIn = requireAuth(deps.auth);
+  app.use('/api/tts', signedIn, ttsRouter(deps.tts));
+  app.use('/api/transcriptions', signedIn, transcriptionsRouter(deps.transcriptions));
   app.use('/api', notFoundHandler);
 
   const dist = deps.clientDistDir ? resolve(deps.clientDistDir) : undefined;

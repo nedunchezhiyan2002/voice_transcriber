@@ -7,6 +7,7 @@ Vaani transcribes live speech in **English, Hindi and code-switched Hinglish**. 
   - Gemini Live (primary, streaming)
   - self-hosted **Whisper** (any OpenAI-compatible server, e.g. faster-whisper-server)
   - the browser's **Web Speech API**, used when no server provider is configured
+- **Accounts**: email and password sign-in. Each user sees only their own transcriptions, and only signed-in users can record (which spends the server's speech-to-text quota).
 - **History dashboard** with full CRUD: paginated list, keyword search, language filter, inline editing of title and text, copy, `.txt`/`.json` export, delete with confirmation.
 - **Read Aloud**: uses the browser's `speechSynthesis` by default. Can instead use a self-hosted Kokoro/Piper server through `/api/tts`. No paid services are required.
 - **Production-ready setup**:
@@ -130,6 +131,8 @@ All server variables are validated at startup (`server/src/config/env.ts`). If a
 | `DATABASE_SSL` | `false` | `true` for managed Postgres that requires TLS (Neon, Supabase, external Render URLs) |
 | `DATABASE_POOL_MAX` | `10` | Connection pool size |
 | `RUN_MIGRATIONS_ON_START` | `true` | Apply `server/src/db/migrations/*.sql` on boot |
+| `ALLOW_SIGNUPS` | `true` | Allow new accounts. Set `false` after creating your own to close the app to newcomers. |
+| `SESSION_COOKIE_SAMESITE` | `lax` | `none` only when the frontend is on a different site (Option B below); the cookie is then also `Secure`. |
 | `CORS_ORIGINS` | *(empty)* | Comma-separated frontend origins (needed only when the frontend is on another domain). `*` allows any origin. In development every origin is allowed. |
 | `STT_DEFAULT_PROVIDER` | `gemini` | `gemini` \| `whisper` \| `browser`. If the chosen provider is unavailable, the next available one is used. |
 | `GEMINI_API_KEY` | *(empty)* | Enables Gemini Live |
@@ -158,18 +161,19 @@ All server variables are validated at startup (`server/src/config/env.ts`). If a
 2. **Stream.** `ServerStreamEngine` opens `ws(s)://<host>/ws/transcribe`, sends a `start` message, then streams binary PCM frames.
    - If the connection drops, it reconnects with exponential backoff (up to 5 tries) and buffers up to 15 s of audio meanwhile.
    - Words from an interrupted utterance are kept rather than lost.
-3. **Recognise.** The server's `GeminiLiveProvider` opens a Live session with these settings:
+3. **Recognise.** The server's `GeminiLiveProvider` splits the audio into phrases itself and sends **each phrase over its own short Live connection**, with the next connection opened in advance:
+   - Why: Gemini Live is a conversation API. With its own voice detection it only transcribes after a clear pause, and while the model is replying it skips the following audio. On continuous sound (a video or song) an 86 s recording produced two fragments; per-phrase connections produced 14 lines.
+   - A phrase ends at the first 200 ms quiet moment after 3 s of audio, or at 9 s. Thresholds adapt to the room's noise floor. Silence between phrases is not sent.
+   - Each connection uses:
    - `inputAudioTranscription.languageCodes` set from the UI hint: Auto → `en-IN, hi-IN`, English → `en-IN, en-US`, Hindi → `hi-IN`. The order matters. With `hi-IN` first, English words get transliterated into Devanagari. With `en-IN` first, Hindi is still written in Devanagari and Hinglish comes out romanized. Pick **Hindi** to get everything in Devanagari.
-   - server-side VAD, sliding-window context compression (for long sessions), and session resumption
+   - manual activity detection (`activityStart` / `activityEnd` around the phrase)
 
-   It turns `interimInputTranscription` and `inputTranscription` events into **partial** updates. It emits a **final** utterance on `finished`, `turnComplete` or 1.8 s of transcription silence.
-   - In testing, `gemini-3.8-live` sends one `inputTranscription` per utterance, about 0.3–0.6 s after you pause, and no interim events. The live view therefore updates phrase by phrase. If a model does send interim events, they are shown word by word.
-   - It handles `goAway` by rotating the connection transparently, and reconnects with the resumption handle if the socket drops.
+   A phrase's text usually arrives about 1 s after it ends and is shown as a **partial**. It becomes **final** when the model starts its reply, 1.2 s after the last text, or after 6 s. Finals are emitted in spoken order even if a later phrase answers first.
    - The `WhisperHttpProvider` works differently: an adaptive energy VAD splits the audio on pauses, and each utterance is posted to the Whisper server as a WAV file.
 4. **Language tagging.** Each final utterance is tagged `en`, `hi` or `hi-en` (Hinglish). The tag comes from a script- and lexicon-based detector (Devanagari ratio plus common romanised Hindi words), falling back to the provider's language code. The recording's overall language is the merged tag.
 5. **Stop and save.** On stop, the server flushes trailing audio and waits for the last transcripts, then reports the duration. The UI opens a review editor where you can set a title and fix the text before saving (`POST /api/transcriptions`).
 
-Pause sends `audioStreamEnd` to Gemini so it finalizes what it heard. Audio captured while paused is dropped, and the timer stops.
+Pause ends the current phrase so Gemini transcribes what it heard. Audio captured while paused is dropped, and the timer stops.
 
 ### WebSocket protocol: `/ws/transcribe`
 
@@ -193,6 +197,15 @@ Pause sends `audioStreamEnd` to Gemini so it finalizes what it heard. Audio capt
 | --- | --- |
 | `GET /api/health` | `200 {status:"ok",database:"up",providers:{…}}`, or `503` if the database is down |
 | `GET /api/config` | Available providers, default provider, language options, TTS capabilities |
+| `POST /api/auth/register` | Body: `{email, password}` (8–128 characters). Creates the account and signs in: `201 {user}` plus the session cookie. `409` if the email is taken. |
+| `POST /api/auth/login` | Body: `{email, password}`. `200 {user}` plus the session cookie, or `401 invalid_credentials`. Limited to 20 attempts per 15 minutes per IP. |
+| `POST /api/auth/logout` | Deletes the session and clears the cookie. `204` |
+| `GET /api/auth/me` | `{user}` when signed in, `{user: null}` otherwise |
+
+Everything under `/api/transcriptions` and `/api/tts`, and the `/ws/transcribe` WebSocket, requires a signed-in session (`401` otherwise). Transcription routes only see the caller's own rows: another user's id returns `404`, exactly like a missing one.
+
+| Method & path | Description |
+| --- | --- |
 | `GET /api/transcriptions?q=&language=&page=1&pageSize=20` | Paginated list, newest first. `q` is a case-insensitive literal substring match on title and content. `language` is one of `en`, `hi`, `hi-en`, `unknown`. |
 | `GET /api/transcriptions/:id` | Single transcription (`404` if missing, `400` for a malformed UUID) |
 | `POST /api/transcriptions` | Body: `{content, title?, provider?, duration_seconds?, language_detected?}`. Title, word count and language are derived when omitted. Returns `201` with a `Location` header. |
@@ -202,9 +215,15 @@ Pause sends `audioStreamEnd` to Gemini so it finalizes what it heard. Audio capt
 
 Errors share one format: `{"error":{"code":"validation_error","message":"…","details":[{"path":"content","message":"…"}]}}`.
 
-### Schema (`server/src/db/migrations/001_create_transcriptions.sql`)
+### Schema (`server/src/db/migrations/`)
+
+`users`: `id` UUID PK, `email` (unique, lower-cased), `password_hash` (scrypt with a random salt), `created_at`.
+
+`sessions`: `token_hash` PK (SHA-256 of the cookie token, so a database leak exposes no live session), `user_id`, `created_at`, `expires_at` (30 days).
 
 `transcriptions` columns:
+
+- `user_id` UUID, references `users` (deleting a user deletes their transcriptions)
 
 - `id` UUID PK
 - `title`
@@ -215,14 +234,14 @@ Errors share one format: `{"error":{"code":"validation_error","message":"…","d
 - `word_count`
 - `created_at`, `updated_at` TIMESTAMPTZ
 
-There are indexes on `created_at DESC` and `language_detected`.
+There are indexes on `(user_id, created_at DESC)`, `created_at DESC` and `language_detected`. Transcriptions saved before accounts existed belong to the **first account created**.
 
 ---
 
 ## Testing
 
 ```bash
-npm test                                   # 67 tests, no external services needed
+npm test                                   # 85 server tests, no external services needed
 TEST_DATABASE_URL=postgres://vaani:vaani@localhost:5432/vaani npm test   # + real PostgreSQL integration test
 ```
 
@@ -231,10 +250,11 @@ The API tests use **pg-mem**, an in-process PostgreSQL emulator. They run the **
 | File | Covers |
 | --- | --- |
 | `transcriptions.api.test.ts` | Every CRUD route, validation errors, malformed JSON, search (including literal `%`/`_`), language filter, pagination, 404s, derived fields, health/config/TTS endpoints |
-| `ws.test.ts` | WebSocket protocol: partial/final streaming, pause/resume, duration, provider failures, browser-fallback signalling, invalid messages, disconnect cleanup, origin rejection |
-| `providers.test.ts` | Gemini Live session config and transcript assembly (with a simulated Live client), finish/flush, setup rejection; Whisper VAD segmentation, request ordering, error handling |
+| `auth.api.test.ts` | Sign-up, sign-in, sign-out, cookie flags, password hashing, duplicate emails, expired sessions, closed sign-ups, rate limiting, 401s for signed-out callers, isolation between users, first account claiming older rows |
+| `ws.test.ts` | WebSocket protocol: partial/final streaming, pause/resume, duration, provider failures, browser-fallback signalling, invalid messages, disconnect cleanup, origin rejection, 401 for signed-out upgrades |
+| `providers.test.ts` | Gemini Live phrase splitting, one connection per phrase, in-order finals, silence skipping, finish/flush, setup rejection (with a simulated Live client); Whisper VAD segmentation, request ordering, error handling |
 | `text.test.ts` | Language detection (English/Hindi/Hinglish/romanised Hindi), word count, titles, WAV encoding, origin policy |
-| `postgres.integration.test.ts` | Migrations (idempotent) and the CRUD lifecycle on real PostgreSQL |
+| `postgres.integration.test.ts` | Migrations (idempotent), the CRUD lifecycle and per-user isolation on real PostgreSQL |
 
 ---
 
@@ -273,6 +293,7 @@ On Cloud Run, raise the request timeout to cover long recordings. WebSockets are
    - `DATABASE_SSL=true`
    - `GEMINI_API_KEY=…`
    - `CORS_ORIGINS=https://<your-app>.vercel.app`
+   - `SESSION_COOKIE_SAMESITE=none` (the session cookie has to cross sites)
 3. **Frontend (Vercel).**
    1. Import the repo and set **Root Directory** to `client`. `client/vercel.json` configures the Vite build and the SPA rewrites.
    2. Add the environment variable `VITE_API_URL=https://<your-backend-host>`. The WebSocket URL is derived from it automatically (`wss://…/ws/transcribe`).
@@ -283,6 +304,7 @@ On Cloud Run, raise the request timeout to cover long recordings. WebSockets are
 - [ ] Serve over **HTTPS**. Browsers only allow microphone access on secure origins (localhost is exempt).
 - [ ] Set `NODE_ENV=production`, plus `CORS_ORIGINS` if the frontend is on another domain.
 - [ ] Set `DATABASE_SSL=true` for managed databases that need TLS.
+- [ ] Create your own account first: it inherits transcriptions saved before sign-in existed. Set `ALLOW_SIGNUPS=false` if only you should use the app.
 - [ ] Keep `GEMINI_API_KEY` server-side only. The browser never sees it; audio is proxied through the backend.
 - [ ] Optional self-hosted services:
   - Whisper: `docker run -p 8000:8000 fedirz/faster-whisper-server:latest-cpu`, then set `WHISPER_URL`

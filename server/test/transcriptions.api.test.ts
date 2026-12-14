@@ -2,23 +2,25 @@ import request from 'supertest';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Express } from 'express';
 import pg from 'pg';
-import { createTestApp } from './helpers.js';
+import { createTestApp, signedInAgent } from './helpers.js';
 
 let app: Express;
+let agent: Awaited<ReturnType<typeof signedInAgent>>;
 
 beforeEach(async () => {
   ({ app } = await createTestApp());
+  agent = await signedInAgent(app);
 });
 
 async function create(body: Record<string, unknown>) {
-  const res = await request(app).post('/api/transcriptions').send(body);
+  const res = await agent.post('/api/transcriptions').send(body);
   expect(res.status).toBe(201);
   return res.body;
 }
 
 describe('POST /api/transcriptions', () => {
   it('creates a transcription with derived fields', async () => {
-    const res = await request(app)
+    const res = await agent
       .post('/api/transcriptions')
       .send({ content: '  Hello world, this is a test.  ', provider: 'gemini', duration_seconds: 12.345 });
 
@@ -63,14 +65,14 @@ describe('POST /api/transcriptions', () => {
     [{ content: 'x', language_detected: 'fr' }, 'language_detected'],
     [{ content: 'x', unexpected: true }, ''],
   ])('rejects invalid body %j', async (body, field) => {
-    const res = await request(app).post('/api/transcriptions').send(body);
+    const res = await agent.post('/api/transcriptions').send(body);
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('validation_error');
     expect(res.body.error.details.some((d: { path: string }) => d.path === field)).toBe(true);
   });
 
   it('rejects malformed JSON', async () => {
-    const res = await request(app).post('/api/transcriptions').set('content-type', 'application/json').send('{"content":');
+    const res = await agent.post('/api/transcriptions').set('content-type', 'application/json').send('{"content":');
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('invalid_json');
   });
@@ -85,48 +87,48 @@ describe('GET /api/transcriptions', () => {
   });
 
   it('lists newest first with pagination metadata', async () => {
-    const res = await request(app).get('/api/transcriptions?page=1&pageSize=3');
+    const res = await agent.get('/api/transcriptions?page=1&pageSize=3');
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ page: 1, pageSize: 3, total: 4, totalPages: 2 });
     expect(res.body.items).toHaveLength(3);
     expect(res.body.items[0].title).toBe('100% done_ok');
 
-    const page2 = await request(app).get('/api/transcriptions?page=2&pageSize=3');
+    const page2 = await agent.get('/api/transcriptions?page=2&pageSize=3');
     expect(page2.body.items).toHaveLength(1);
     expect(page2.body.items[0].title).toBe('Grocery list');
   });
 
   it('searches title and content case-insensitively', async () => {
-    const byContent = await request(app).get('/api/transcriptions').query({ q: 'MILK' });
+    const byContent = await agent.get('/api/transcriptions').query({ q: 'MILK' });
     expect(byContent.body.items.map((t: { title: string }) => t.title)).toEqual(['Grocery list']);
 
-    const byTitle = await request(app).get('/api/transcriptions').query({ q: 'hindi' });
+    const byTitle = await agent.get('/api/transcriptions').query({ q: 'hindi' });
     expect(byTitle.body.total).toBe(1);
 
-    const devanagari = await request(app).get('/api/transcriptions').query({ q: 'बाज़ार' });
+    const devanagari = await agent.get('/api/transcriptions').query({ q: 'बाज़ार' });
     expect(devanagari.body.total).toBe(1);
   });
 
   it('treats LIKE wildcards in the query literally', async () => {
-    const pct = await request(app).get('/api/transcriptions').query({ q: '%' });
+    const pct = await agent.get('/api/transcriptions').query({ q: '%' });
     expect(pct.body.items.map((t: { title: string }) => t.title)).toEqual(['100% done_ok']);
-    const underscore = await request(app).get('/api/transcriptions').query({ q: '_' });
+    const underscore = await agent.get('/api/transcriptions').query({ q: '_' });
     expect(underscore.body.total).toBe(1);
   });
 
   it('filters by language and combines with search', async () => {
-    const hi = await request(app).get('/api/transcriptions').query({ language: 'hi' });
+    const hi = await agent.get('/api/transcriptions').query({ language: 'hi' });
     expect(hi.body.items.map((t: { title: string }) => t.title)).toEqual(['Hindi note']);
 
-    const mixed = await request(app).get('/api/transcriptions').query({ language: 'hi-en', q: 'meeting' });
+    const mixed = await agent.get('/api/transcriptions').query({ language: 'hi-en', q: 'meeting' });
     expect(mixed.body.total).toBe(1);
 
-    const none = await request(app).get('/api/transcriptions').query({ language: 'hi', q: 'milk' });
+    const none = await agent.get('/api/transcriptions').query({ language: 'hi', q: 'milk' });
     expect(none.body).toMatchObject({ total: 0, items: [], totalPages: 1 });
   });
 
   it.each(['page=0', 'pageSize=101', 'language=de', 'page=abc'])('rejects invalid query %s', async (qs) => {
-    const res = await request(app).get(`/api/transcriptions?${qs}`);
+    const res = await agent.get(`/api/transcriptions?${qs}`);
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('validation_error');
   });
@@ -135,17 +137,17 @@ describe('GET /api/transcriptions', () => {
 describe('GET /api/transcriptions/:id', () => {
   it('returns a single transcription', async () => {
     const created = await create({ content: 'Fetch me' });
-    const res = await request(app).get(`/api/transcriptions/${created.id}`);
+    const res = await agent.get(`/api/transcriptions/${created.id}`);
     expect(res.status).toBe(200);
     expect(res.body).toEqual(created);
   });
 
   it('returns 404 for unknown ids and 400 for malformed ids', async () => {
-    const missing = await request(app).get('/api/transcriptions/3f1c1a2e-1d6b-4c8a-9a51-6b3f1f2e9d10');
+    const missing = await agent.get('/api/transcriptions/3f1c1a2e-1d6b-4c8a-9a51-6b3f1f2e9d10');
     expect(missing.status).toBe(404);
     expect(missing.body.error.code).toBe('not_found');
 
-    const bad = await request(app).get('/api/transcriptions/not-a-uuid');
+    const bad = await agent.get('/api/transcriptions/not-a-uuid');
     expect(bad.status).toBe(400);
   });
 });
@@ -153,7 +155,7 @@ describe('GET /api/transcriptions/:id', () => {
 describe('PATCH /api/transcriptions/:id', () => {
   it('updates the title only', async () => {
     const created = await create({ content: 'Some words here' });
-    const res = await request(app).patch(`/api/transcriptions/${created.id}`).send({ title: '  Renamed  ' });
+    const res = await agent.patch(`/api/transcriptions/${created.id}`).send({ title: '  Renamed  ' });
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ title: 'Renamed', content: 'Some words here', word_count: 3 });
     expect(new Date(res.body.updated_at).getTime()).toBeGreaterThanOrEqual(new Date(created.updated_at).getTime());
@@ -161,24 +163,24 @@ describe('PATCH /api/transcriptions/:id', () => {
 
   it('recomputes word count and language when content changes', async () => {
     const created = await create({ content: 'Plain English text' });
-    const res = await request(app)
+    const res = await agent
       .patch(`/api/transcriptions/${created.id}`)
       .send({ content: 'आज मौसम बहुत अच्छा है दोस्तों' });
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ language_detected: 'hi', word_count: 6 });
 
-    const fetched = await request(app).get(`/api/transcriptions/${created.id}`);
+    const fetched = await agent.get(`/api/transcriptions/${created.id}`);
     expect(fetched.body.content).toBe('आज मौसम बहुत अच्छा है दोस्तों');
   });
 
   it.each([{}, { content: '' }, { title: '' }, { provider: 'gemini' }])('rejects invalid patch %j', async (body) => {
     const created = await create({ content: 'x' });
-    const res = await request(app).patch(`/api/transcriptions/${created.id}`).send(body);
+    const res = await agent.patch(`/api/transcriptions/${created.id}`).send(body);
     expect(res.status).toBe(400);
   });
 
   it('returns 404 for unknown ids', async () => {
-    const res = await request(app)
+    const res = await agent
       .patch('/api/transcriptions/3f1c1a2e-1d6b-4c8a-9a51-6b3f1f2e9d10')
       .send({ title: 'nope' });
     expect(res.status).toBe(404);
@@ -188,12 +190,12 @@ describe('PATCH /api/transcriptions/:id', () => {
 describe('DELETE /api/transcriptions/:id', () => {
   it('deletes and then returns 404', async () => {
     const created = await create({ content: 'Delete me' });
-    const del = await request(app).delete(`/api/transcriptions/${created.id}`);
+    const del = await agent.delete(`/api/transcriptions/${created.id}`);
     expect(del.status).toBe(204);
 
-    const again = await request(app).delete(`/api/transcriptions/${created.id}`);
+    const again = await agent.delete(`/api/transcriptions/${created.id}`);
     expect(again.status).toBe(404);
-    const get = await request(app).get(`/api/transcriptions/${created.id}`);
+    const get = await agent.get(`/api/transcriptions/${created.id}`);
     expect(get.status).toBe(404);
   });
 });
@@ -214,8 +216,8 @@ describe('system endpoints', () => {
   });
 
   it('POST /api/tts returns 503 when not configured and validates input', async () => {
-    expect((await request(app).post('/api/tts').send({ text: 'hi' })).status).toBe(503);
-    expect((await request(app).post('/api/tts').send({ text: '' })).status).toBe(400);
+    expect((await agent.post('/api/tts').send({ text: 'hi' })).status).toBe(503);
+    expect((await agent.post('/api/tts').send({ text: '' })).status).toBe(400);
   });
 
   it('POST /api/tts proxies to an OpenAI-compatible speech server', async () => {
@@ -225,7 +227,7 @@ describe('system endpoints', () => {
       return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'audio/mpeg' } });
     };
     const { app: ttsApp } = await createTestApp({ tts: { url: 'http://kokoro:8880', fetchImpl } });
-    const res = await request(ttsApp).post('/api/tts').send({ text: 'नमस्ते' }).buffer(true);
+    const res = await (await signedInAgent(ttsApp)).post('/api/tts').send({ text: 'नमस्ते' }).buffer(true);
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toBe('audio/mpeg');
     expect(calls[0]).toEqual({
@@ -242,10 +244,11 @@ describe('system endpoints', () => {
     expect(health.status).toBe(503);
     expect(health.body).toMatchObject({ status: 'degraded', database: 'down' });
 
-    const list = await request(offline).get('/api/transcriptions');
+    // a session cookie has to be checked against the database, which is down
+    const list = await request(offline).get('/api/transcriptions').set('cookie', 'vaani_session=abc');
     expect(list.status).toBe(503);
     expect(list.body.error.code).toBe('database_unavailable');
-    const create = await request(offline).post('/api/transcriptions').send({ content: 'x' });
+    const create = await request(offline).post('/api/auth/login').send({ email: 'a@b.co', password: 'whatever1' });
     expect(create.status).toBe(503);
     await down.end();
   });

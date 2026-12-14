@@ -25,6 +25,7 @@ export interface NewTranscription {
 export type TranscriptionPatch = Partial<Pick<Transcription, 'title' | 'content' | 'language_detected' | 'word_count'>>;
 
 export interface ListOptions {
+  userId: string;
   q?: string;
   language?: DetectedLanguage;
   limit: number;
@@ -33,10 +34,10 @@ export interface ListOptions {
 
 export interface TranscriptionRepository {
   list(opts: ListOptions): Promise<{ items: Transcription[]; total: number }>;
-  findById(id: string): Promise<Transcription | null>;
-  create(data: NewTranscription): Promise<Transcription>;
-  update(id: string, patch: TranscriptionPatch): Promise<Transcription | null>;
-  delete(id: string): Promise<boolean>;
+  findById(userId: string, id: string): Promise<Transcription | null>;
+  create(userId: string, data: NewTranscription): Promise<Transcription>;
+  update(userId: string, id: string, patch: TranscriptionPatch): Promise<Transcription | null>;
+  delete(userId: string, id: string): Promise<boolean>;
 }
 
 const COLUMNS = 'id, title, content, language_detected, provider, duration_seconds, word_count, created_at, updated_at';
@@ -62,9 +63,10 @@ function toEntity(row: Row): Transcription {
 export class PgTranscriptionRepository implements TranscriptionRepository {
   constructor(private readonly db: Queryable) {}
 
-  async list({ q, language, limit, offset }: ListOptions) {
-    const where: string[] = [];
-    const params: unknown[] = [];
+  async list({ userId, q, language, limit, offset }: ListOptions) {
+    // Every query is scoped to the owner: users never see each other's transcriptions.
+    const params: unknown[] = [userId];
+    const where: string[] = ['user_id = $1'];
     if (q) {
       // Case-insensitive literal substring match: no LIKE wildcards to escape in user input.
       params.push(q.toLowerCase());
@@ -74,7 +76,7 @@ export class PgTranscriptionRepository implements TranscriptionRepository {
       params.push(language);
       where.push(`language_detected = $${params.length}`);
     }
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const whereSql = `WHERE ${where.join(' AND ')}`;
 
     const countRes = await this.db.query<{ total: string | number }>(
       `SELECT COUNT(*) AS total FROM transcriptions ${whereSql}`,
@@ -89,22 +91,22 @@ export class PgTranscriptionRepository implements TranscriptionRepository {
     return { items: rows.rows.map(toEntity), total: Number(countRes.rows[0]?.total ?? 0) };
   }
 
-  async findById(id: string) {
-    const res = await this.db.query<Row>(`SELECT ${COLUMNS} FROM transcriptions WHERE id = $1`, [id]);
+  async findById(userId: string, id: string) {
+    const res = await this.db.query<Row>(`SELECT ${COLUMNS} FROM transcriptions WHERE id = $1 AND user_id = $2`, [id, userId]);
     return res.rows[0] ? toEntity(res.rows[0]) : null;
   }
 
-  async create(data: NewTranscription) {
+  async create(userId: string, data: NewTranscription) {
     const res = await this.db.query<Row>(
-      `INSERT INTO transcriptions (title, content, language_detected, provider, duration_seconds, word_count)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO transcriptions (title, content, language_detected, provider, duration_seconds, word_count, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING ${COLUMNS}`,
-      [data.title, data.content, data.language_detected, data.provider, data.duration_seconds, data.word_count],
+      [data.title, data.content, data.language_detected, data.provider, data.duration_seconds, data.word_count, userId],
     );
     return toEntity(res.rows[0]!);
   }
 
-  async update(id: string, patch: TranscriptionPatch) {
+  async update(userId: string, id: string, patch: TranscriptionPatch) {
     const sets: string[] = [];
     const params: unknown[] = [];
     for (const key of PATCHABLE) {
@@ -112,18 +114,18 @@ export class PgTranscriptionRepository implements TranscriptionRepository {
       params.push(patch[key]);
       sets.push(`${key} = $${params.length}`);
     }
-    if (sets.length === 0) return this.findById(id);
+    if (sets.length === 0) return this.findById(userId, id);
     sets.push('updated_at = now()');
-    params.push(id);
+    params.push(id, userId);
     const res = await this.db.query<Row>(
-      `UPDATE transcriptions SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING ${COLUMNS}`,
+      `UPDATE transcriptions SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND user_id = $${params.length} RETURNING ${COLUMNS}`,
       params,
     );
     return res.rows[0] ? toEntity(res.rows[0]) : null;
   }
 
-  async delete(id: string) {
-    const res = await this.db.query('DELETE FROM transcriptions WHERE id = $1', [id]);
+  async delete(userId: string, id: string) {
+    const res = await this.db.query('DELETE FROM transcriptions WHERE id = $1 AND user_id = $2', [id, userId]);
     return (res.rowCount ?? 0) > 0;
   }
 }

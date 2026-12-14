@@ -9,6 +9,9 @@ import { createPool } from './db/pool.js';
 import { canPrettyPrint, createLogger } from './lib/logger.js';
 import { createOriginPolicy } from './lib/origins.js';
 import { PgTranscriptionRepository } from './repositories/transcription.repository.js';
+import { PgUserRepository } from './repositories/user.repository.js';
+import { AuthService } from './services/auth.service.js';
+import { readCookie, SESSION_COOKIE } from './middleware/auth.js';
 import { GeminiLiveProvider } from './services/stt/gemini.provider.js';
 import { ProviderRegistry } from './services/stt/registry.js';
 import { WhisperHttpProvider } from './services/stt/whisper.provider.js';
@@ -82,9 +85,12 @@ const defaultDist = join(here, '..', '..', 'client', 'dist');
 const clientDistDir = env.CLIENT_DIST_DIR ?? (existsSync(defaultDist) ? defaultDist : undefined);
 
 const origins = createOriginPolicy(env.CORS_ORIGINS, isProd);
+const auth = new AuthService(new PgUserRepository(pool), logger.child({ component: 'auth' }), { allowSignups: env.ALLOW_SIGNUPS });
 const app = createApp({
   db: pool,
   transcriptions: new TranscriptionService(new PgTranscriptionRepository(pool)),
+  auth,
+  cookies: { secure: isProd, sameSite: env.SESSION_COOKIE_SAMESITE },
   registry,
   tts: new TtsService({ url: env.TTS_HTTP_URL, model: env.TTS_MODEL, voice: env.TTS_VOICE }),
   logger,
@@ -100,6 +106,8 @@ const closeWs = attachTranscribeWs(server, {
   // Browsers always send Origin on WS upgrades: allow same-host pages plus configured origins.
   isOriginAllowed: (origin, host) => origins.isAllowed(origin, host),
   maxSessionSeconds: env.MAX_SESSION_SECONDS,
+  // Only signed-in users may stream audio (it spends the server's speech-to-text quota).
+  authenticate: async (req) => !!(await auth.authenticate(readCookie(req, SESSION_COOKIE))),
   debugAudioDir: isProd ? undefined : join(here, '..', '..', 'logs', 'audio'),
 });
 

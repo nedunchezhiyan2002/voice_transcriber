@@ -197,6 +197,34 @@ describe('/ws/transcribe', () => {
     expect(provider.closed).toBe(true);
   });
 
+  it('refuses the upgrade with 401 when the user is not signed in', async () => {
+    server = createServer();
+    const seen: Array<string | undefined> = [];
+    dispose = attachTranscribeWs(server, {
+      registry: new ProviderRegistry([new ScriptedProvider(['ok'])], 'gemini'),
+      logger,
+      isOriginAllowed: () => true,
+      maxSessionSeconds: 3600,
+      authenticate: async (req) => {
+        seen.push(req.headers.cookie);
+        return req.headers.cookie === 'vaani_session=good';
+      },
+    });
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}${TRANSCRIBE_PATH}`;
+
+    const anon = new WebSocket(url);
+    expect(await new Promise((r) => anon.on('unexpected-response', (_req, res) => r(res.statusCode)))).toBe(401);
+
+    const signedIn = new WebSocket(url, { headers: { cookie: 'vaani_session=good' } });
+    await new Promise((resolve, reject) => {
+      signedIn.on('open', resolve);
+      signedIn.on('error', reject);
+    });
+    signedIn.close();
+    expect(seen).toEqual([undefined, 'vaani_session=good']);
+  });
+
   it('rejects disallowed origins during the upgrade', async () => {
     const url = await start([new ScriptedProvider([])], false);
     const ws = new WebSocket(url, { headers: { origin: 'https://evil.test' } });

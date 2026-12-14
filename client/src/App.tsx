@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react';
-import { AudioLines, Database, Server } from 'lucide-react';
+import { AudioLines, Database, Loader2, LogOut, Server } from 'lucide-react';
+import { AuthScreen } from './components/AuthScreen';
 import { HistoryPanel } from './components/HistoryPanel';
 import { RecorderPanel } from './components/RecorderPanel';
+import { Button } from './components/ui';
+import { useAuth } from './hooks/useAuth';
 import { useTranscriptions } from './hooks/useTranscriptions';
 import { api } from './lib/api';
 import type { AppConfig } from './lib/types';
@@ -11,7 +14,7 @@ type Health = 'checking' | 'ok' | 'degraded' | 'offline';
 export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [health, setHealth] = useState<Health>('checking');
-  const history = useTranscriptions();
+  const auth = useAuth();
 
   useEffect(() => {
     let cancelled = false;
@@ -64,14 +67,55 @@ export default function App() {
           <p className="text-sm text-slate-500 dark:text-slate-400">Real-time speech-to-text for English, Hindi &amp; Hinglish</p>
         </div>
         <HealthBadge health={health} />
+        {auth.user && <UserMenu email={auth.user.email} onSignOut={auth.logout} />}
       </header>
 
-      <main className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-        <div className="lg:sticky lg:top-6">
-          <RecorderPanel config={config} onSave={history.create} />
+      {auth.status === 'loading' ? (
+        <div className="flex justify-center py-24 text-slate-400" aria-label="Loading">
+          <Loader2 className="size-6 animate-spin" />
         </div>
-        <HistoryPanel history={history} serverTts={!!config?.tts.server} />
-      </main>
+      ) : auth.user ? (
+        // Keyed by user so nothing from a previous account's session lingers after switching accounts.
+        <Workspace key={auth.user.id} config={config} />
+      ) : (
+        <AuthScreen />
+      )}
+    </div>
+  );
+}
+
+/** Recorder and history: only mounted for a signed-in user. */
+function Workspace({ config }: { config: AppConfig | null }) {
+  const history = useTranscriptions();
+  return (
+    <main className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+      <div className="lg:sticky lg:top-6">
+        <RecorderPanel config={config} onSave={history.create} />
+      </div>
+      <HistoryPanel history={history} serverTts={!!config?.tts.server} />
+    </main>
+  );
+}
+
+function UserMenu({ email, onSignOut }: { email: string; onSignOut: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="flex items-center gap-2">
+      <span className="max-w-[14rem] truncate text-sm text-slate-600 dark:text-slate-300" title={email}>
+        {email}
+      </span>
+      <Button
+        size="sm"
+        variant="ghost"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          void onSignOut().finally(() => setBusy(false));
+        }}
+      >
+        <LogOut className="size-3.5" />
+        Sign out
+      </Button>
     </div>
   );
 }

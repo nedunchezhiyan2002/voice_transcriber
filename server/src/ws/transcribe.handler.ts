@@ -20,6 +20,8 @@ export interface TranscribeWsOptions {
   maxSessionSeconds: number;
   /** Development aid: save each session's received audio as WAV in this directory. */
   debugAudioDir?: string;
+  /** Checks the upgrade request's session; when it resolves false the upgrade is refused with 401. */
+  authenticate?: (req: IncomingMessage) => Promise<boolean>;
   /** Heartbeat interval for detecting dead sockets. */
   heartbeatMs?: number;
 }
@@ -39,7 +41,26 @@ export function attachTranscribeWs(server: Server, opts: TranscribeWsOptions): (
       socket.destroy();
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    if (!opts.authenticate) {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+      return;
+    }
+    opts.authenticate(req).then(
+      (ok) => {
+        if (socket.destroyed) return;
+        if (!ok) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+      },
+      (err: Error) => {
+        opts.logger.warn({ err: err.message }, 'websocket authentication failed');
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      },
+    );
   };
   server.on('upgrade', onUpgrade);
 

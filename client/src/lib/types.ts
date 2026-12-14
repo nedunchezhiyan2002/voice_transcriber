@@ -56,3 +56,9 @@ export const PROVIDER_LABELS: Record<Transcription['provider'], string> = {
   browser: 'Browser',
   manual: 'Manual',
 };
+
+export interface User {
+  id: string;
+  email: string;
+  created_at: string;
+}
